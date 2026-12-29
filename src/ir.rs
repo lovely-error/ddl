@@ -27,7 +27,7 @@ use crate::parse::{
 use crate::symbols::Symbols;
 use crate::ty::{
     self, ConstError, MemKind, OpTyError, Ty, binop_result, bits_for, comparison_operand_ty,
-    const_eval, literal_fits, resolve_type_expr,
+    const_eval_folded_with, const_eval_with, literal_fits, resolve_type_expr,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -662,6 +662,20 @@ pub fn classify_param(
     }
 }
 
+/// Active return context for the `fun` currently being lowered (top-level or
+/// inlined). Tracks the return value and a 1-bit `done` flag so early `return`
+/// statements inside `if`, `match`, and unrolled `for` loops guard subsequent
+/// statements, `inout` mutations, memory writes, and assertions.
+#[derive(Clone)]
+pub struct ReturnCtx {
+    pub fn_name: String,
+    pub ret_ty: Option<Ty>,
+    pub ret_var: Option<String>,
+    pub done_var: String,
+    pub done_true: Option<ValueId>,
+    pub done_false: Option<ValueId>,
+}
+
 pub struct Lowerer<'a> {
     map: &'a SourceMap,
     pub syms: &'a Symbols,
@@ -720,7 +734,8 @@ pub struct Lowerer<'a> {
     /// one on -- so a diagnostic raised from the middle of a lowering pass had
     /// no location at all and rendered at line 1 of the file, whichever line
     /// it was actually about.
-    anchors: Vec<Span>,
+    pub anchors: Vec<Span>,
+    pub return_stack: Vec<ReturnCtx>,
     values: Vec<ValueDef>,
     ports: Vec<Port>,
 }
@@ -828,9 +843,66 @@ impl<'a> Lowerer<'a> {
             path: Vec::new(),
             transfer_paths: HashMap::new(),
             anchors: Vec::new(),
+            return_stack: Vec::new(),
             values: Vec::new(),
             ports: Vec::new(),
         }
+    }
+
+    pub fn enter_return_ctx(
+        &mut self,
+        fn_name: String,
+        ret_ty: Option<Ty>,
+        env: &mut Env,
+    ) -> ReturnCtx {
+        let depth = self.return_stack.len();
+        let done_var = format!("@ret_done_{}", depth);
+        // Lazy for legacy `out`-only functions: emit no IR values unless the
+        // function declares `-> T` or actually executes a `return`, so every
+        // existing module keeps byte-for-byte identical wire numbering.
+        let (done_true, done_false, ret_var) = if let Some(ty) = &ret_ty {
+            let dt = self.emit(Ty::BOOL, Op::Const(1));
+            let df = self.emit(Ty::BOOL, Op::Const(0));
+            env.insert(done_var.clone(), Binding::variable(df, Ty::BOOL));
+            let v = format!("@ret_{}", depth);
+            let zero = self.emit(ty.clone(), Op::Const(0));
+            env.insert(v.clone(), Binding::variable(zero, ty.clone()));
+            (Some(dt), Some(df), Some(v))
+        } else {
+            (None, None, None)
+        };
+        let ctx = ReturnCtx {
+            fn_name,
+            ret_ty,
+            ret_var,
+            done_var,
+            done_true,
+            done_false,
+        };
+        self.return_stack.push(ctx.clone());
+        ctx
+    }
+
+    /// Ensures the active `ReturnCtx` has materialized `done_true`/`done_false`
+    /// constants in `env` (used when a void `fun` hits a bare `return`).
+    pub fn ensure_return_done(&mut self, env: &mut Env) -> (ValueId, ValueId, String) {
+        let top = self.return_stack.last_mut().expect("active return ctx");
+        if let (Some(t), Some(f)) = (top.done_true, top.done_false) {
+            return (t, f, top.done_var.clone());
+        }
+        let done_var = top.done_var.clone();
+        let dt = self.emit(Ty::BOOL, Op::Const(1));
+        let df = self.emit(Ty::BOOL, Op::Const(0));
+        let top = self.return_stack.last_mut().expect("active return ctx");
+        top.done_true = Some(dt);
+        top.done_false = Some(df);
+        env.entry(done_var.clone())
+            .or_insert_with(|| Binding::variable(df, Ty::BOOL));
+        (dt, df, done_var)
+    }
+
+    pub fn leave_return_ctx(&mut self) {
+        self.return_stack.pop();
     }
 
 
@@ -2003,20 +2075,61 @@ pub fn lower_function(
         }
     }
 
+    let fn_name = anumspan_to_str(&decl.name).to_string();
+    let ret_ty = match &decl.return_type {
+        Some(t) => match resolve_type_expr(t, syms) {
+            Ok(ty) => Some(ty),
+            Err(e) => {
+                sink.err_at(&decl.name, e.message());
+                return None;
+            }
+        },
+        None => None,
+    };
+
+    let ret_ctx = low.enter_return_ctx(fn_name.clone(), ret_ty.clone(), &mut env);
+    if let (Some(ty), Some(ret_var)) = (&ret_ty, &ret_ctx.ret_var) {
+        let port_name = if low.ports.iter().any(|p| p.name == "result") {
+            "ret_out".to_string()
+        } else {
+            "result".to_string()
+        };
+        let port_id = PortId(low.ports.len() as u32);
+        low.ports.push(Port { name: port_name, dir: PortDir::Out, ty: ty.clone() });
+        out_ports.push((port_id, ret_var.clone()));
+    }
+
     if out_ports.is_empty() {
         let span = map.span_of(&decl.name);
         sink.err_span(
             span,
-            "a function lowered to hardware needs at least one `out` parameter",
+            "a function lowered to hardware needs at least one `out` parameter or `->` return type",
         );
         sink.push(
             Diag::error(span, "no outputs")
-                .with_note("write `result: out u32` in the parameter list"),
+                .with_note("write `-> u32` or `result: out u32` in the signature"),
         );
+        low.leave_return_ctx();
         return None;
     }
 
-    lower_stmts(&mut low, &decl.body, &mut env, sink)?;
+    let lowered_ok = lower_stmts(&mut low, &decl.body, &mut env, sink);
+    low.leave_return_ctx();
+    lowered_ok?;
+
+    if ret_ty.is_some() {
+        let done_val = env.get(&ret_ctx.done_var).and_then(|b| b.value);
+        if done_val != ret_ctx.done_true {
+            sink.push(
+                Diag::error(
+                    map.span_of(&decl.name),
+                    format!("`{}` does not return a value on every path", fn_name),
+                )
+                .with_note("ensure every branch ends with `return <expr>`"),
+            );
+            return None;
+        }
+    }
 
     let mut drivers = Vec::new();
     for (port_id, name) in &out_ports {
@@ -2145,7 +2258,7 @@ fn const_operand(
     // values for an expression that was never going to be used at runtime.
     // Lowering still gets its turn, and is the one that can see a constant
     // parameter, which the syntax cannot.
-    if let Ok(k) = const_eval(expr) {
+    if let Ok(k) = const_eval_with(expr, low.syms) {
         return Some(k);
     }
     let v = lower_expr(low, expr, env, sink)?;
@@ -2939,14 +3052,7 @@ fn lower_offer(
     }
     low.claim_transfer(&pipe_name, low.pipes[ix].used, false, sink)?;
     let want = low.pipes[ix].ty.clone();
-    // A sequence types the value against the pipe, as its sends always have,
-    // so `@send(o, 42)` and `@zeroed()` need no annotation. A process keeps
-    // the plain lowering its netlists were generated with.
-    let mut value = if low.in_pipeline {
-        lower_expr_expecting(low, &args[1], Some(&want), env, sink)?
-    } else {
-        lower_expr(low, &args[1], env, sink)?
-    };
+    let mut value = lower_expr_expecting(low, &args[1], Some(&want), env, sink)?;
     let have = low.ty_of(value);
     if have != want {
         match low.coerce_const(value, &want) {
@@ -2990,6 +3096,86 @@ pub fn lower_stmt_pub(
     lower_stmt(low, stmt, env, sink)
 }
 
+/// Runs `run_rest` only when `done_val == 0` (i.e. no earlier `return` fired),
+/// then muxes every changed variable, return register, and memory write slot
+/// back into `env`.
+fn lower_guarded_by_return(
+    low: &mut Lowerer,
+    done_val: ValueId,
+    ctx: &ReturnCtx,
+    env: &mut Env,
+    sink: &mut DiagSink,
+    run_rest: impl FnOnce(&mut Lowerer, &mut Env, &mut DiagSink) -> Option<()>,
+) -> Option<()> {
+    let done_true = ctx.done_true.expect("guarded return has done_true");
+    let done_false = ctx.done_false.expect("guarded return has done_false");
+    let base = low.mem_slot_counts();
+    let returned_env = env.clone();
+    let mut cont_env = env.clone();
+    if let Some(b) = cont_env.get_mut(&ctx.done_var) {
+        b.value = Some(done_false);
+    }
+
+    let depth = low.push_cond(done_val, false);
+    let ok = run_rest(low, &mut cont_env, sink);
+    low.pop_path(depth);
+    let cont_n = low.mem_slot_counts();
+
+    let names: Vec<String> = env.keys().filter(|k| !k.contains('#')).cloned().collect();
+    for name in names {
+        if name == ctx.done_var {
+            let cont_done = cont_env.get(&name).and_then(|b| b.value);
+            let merged_done = if cont_done == Some(done_true) {
+                done_true
+            } else if cont_done == Some(done_false) || cont_done.is_none() {
+                done_val
+            } else {
+                low.emit(
+                    Ty::BOOL,
+                    Op::Bin { op: BinOp::Or, lhs: done_val, rhs: cont_done.unwrap() },
+                )
+            };
+            if let Some(b) = env.get_mut(&name) {
+                b.value = Some(merged_done);
+            }
+            continue;
+        }
+        let old = returned_env.get(&name).and_then(|b| b.value);
+        let new = cont_env.get(&name).and_then(|b| b.value);
+        match (old, new) {
+            (Some(o), Some(n)) if o == n => {}
+            (Some(o), Some(n)) => {
+                // Peephole: `Mux(done, Mux(done, a, _), n)` simplifies to
+                // `Mux(done, a, n)` so early-return tails emit clean muxes.
+                let effective_old = match low.values[o.0 as usize].op {
+                    Op::Mux { cond, then_val, .. } if cond == done_val => then_val,
+                    _ => o,
+                };
+                let ty = low.ty_of(effective_old);
+                let merged = if effective_old == n {
+                    effective_old
+                } else {
+                    low.emit(
+                        ty,
+                        Op::Mux { cond: done_val, then_val: effective_old, else_val: n },
+                    )
+                };
+                if let Some(b) = env.get_mut(&name) {
+                    b.value = Some(merged);
+                }
+            }
+            (None, Some(n)) => {
+                if let Some(b) = env.get_mut(&name) {
+                    b.value = Some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    low.join_write_slots(done_val, &base, &returned_env, &base, &cont_env, &cont_n, env);
+    ok
+}
+
 pub fn lower_stmts(
     low: &mut Lowerer,
     stmts: &[PrecResInnerStmt],
@@ -3001,7 +3187,30 @@ pub fn lower_stmts(
     // else -- the sink already collects them, and the caller only looks at
     // whether it holds any errors.
     let mut all_ok = true;
-    for stmt in stmts {
+    for (ix, stmt) in stmts.iter().enumerate() {
+        if let Some(ctx) = low.return_stack.last().cloned()
+            && let (Some(done_true), Some(done_false)) = (ctx.done_true, ctx.done_false)
+        {
+            let cur_done = env.get(&ctx.done_var).and_then(|b| b.value);
+            if cur_done == Some(done_true) {
+                break;
+            }
+            if let Some(done_val) = cur_done
+                && done_val != done_false
+            {
+                let rest_ok = lower_guarded_by_return(
+                    low,
+                    done_val,
+                    &ctx,
+                    env,
+                    sink,
+                    |low, env, sink| lower_stmts(low, &stmts[ix..], env, sink),
+                )
+                .is_some();
+                all_ok = all_ok && rest_ok;
+                break;
+            }
+        }
         let ok = lower_stmt(low, stmt, env, sink).is_some();
         all_ok = all_ok && ok;
     }
@@ -3018,6 +3227,7 @@ pub fn lower_stmts(
 pub fn stmt_anchor(stmt: &PrecResInnerStmt) -> Option<AlphanumSpan> {
     match stmt {
         PrecResInnerStmt::VarDecl(d) => Some(d.head_name()),
+        PrecResInnerStmt::ConstDecl(c) => Some(c.name.clone()),
         PrecResInnerStmt::AssignStmt(a) => expr_anchor(&a.lvalue).or_else(|| expr_anchor(&a.rvalue)),
         PrecResInnerStmt::CallStmt(c) => {
             expr_anchor(&c.base).or_else(|| c.args.iter().find_map(expr_anchor))
@@ -3052,7 +3262,10 @@ pub fn expr_anchor(expr: &PrecResExpr) -> Option<AlphanumSpan> {
         PrecResExpr::Splice(parts) => parts.iter().find_map(expr_anchor),
         PrecResExpr::Span(sp) => expr_anchor(&sp.left).or_else(|| expr_anchor(&sp.right)),
         PrecResExpr::StmtBlock(b) => b.components.iter().find_map(stmt_anchor),
-        PrecResExpr::Literal(_) | PrecResExpr::Builtin(_) => None,
+        PrecResExpr::DotVariant(n) => Some(n.clone()),
+        PrecResExpr::Path { base, member } => expr_anchor(base).or(Some(member.clone())),
+        PrecResExpr::Turbofish { base, .. } => expr_anchor(base),
+        PrecResExpr::WidthOf(_) | PrecResExpr::Literal(_) | PrecResExpr::Builtin(_) => None,
     }
 }
 
@@ -3086,26 +3299,28 @@ fn lower_stmt_at(
         PrecResInnerStmt::VarDecl(decl) => {
             let name = anumspan_to_str(&decl.head_name()).to_string();
 
-            // A tuple binding takes one name per result. There are two things
-            // that produce several: `@try_rcv`, which answers with the item and
-            // whether there was one, and a `fun` with several `out` parameters.
+            // A tuple binding takes one name per result: `@first_one` /
+            // `@last_one`, a `fun` with several `out` parameters, or
+            // `@try_rcv` / `@peek`.
             if decl.names().len() > 1 {
-                let callee = match &decl.assign_val {
-                    Some(PrecResExpr::Call { base, .. }) => match &**base {
-                        PrecResExpr::Ref(n) => Some(n.clone()),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(callee) = callee {
-                    let args = match &decl.assign_val {
-                        Some(PrecResExpr::Call { args, .. }) => args.clone(),
-                        _ => unreachable!("matched a call above"),
-                    };
-                    let names = decl.names().to_vec();
-                    return crate::ir_match::inline_call_multi(
-                        low, &callee, &args, &names, env, sink,
-                    );
+                if let Some(PrecResExpr::Call { base, args }) = &decl.assign_val {
+                    match &**base {
+                        PrecResExpr::Builtin(BuiltinOp::FirstOne) => {
+                            return lower_priority_enc_binding(low, decl, false, args, env, sink);
+                        }
+                        PrecResExpr::Builtin(BuiltinOp::LastOne) => {
+                            return lower_priority_enc_binding(low, decl, true, args, env, sink);
+                        }
+                        PrecResExpr::Ref(callee) => {
+                            let callee = callee.clone();
+                            let args = args.clone();
+                            let names = decl.names().to_vec();
+                            return crate::ir_match::inline_call_multi(
+                                low, &callee, &args, &names, env, sink,
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 return lower_try_rcv_binding(low, decl, env, sink);
             }
@@ -3114,21 +3329,6 @@ fn lower_stmt_at(
             // parameters needs the statement form: the expression form has no
             // way to write the argument back, because it never sees the
             // caller's environment mutably.
-            if let Some(PrecResExpr::Call { base, args }) = &decl.assign_val
-                && let PrecResExpr::Ref(callee) = &**base {
-                    let has_inouts = low
-                        .syms
-                        .funcs
-                        .get(anumspan_to_str(callee))
-                        .is_some_and(|sig| sig.inouts().next().is_some());
-                    if has_inouts {
-                        let names = vec![decl.head_name()];
-                        return crate::ir_match::inline_call_multi(
-                            low, callee, args, &names, env, sink,
-                        );
-                    }
-                }
-
             let declared = match &decl.ty_expr {
                 Some(t) => match resolve_type_expr(t, low.syms) {
                     Ok(t) => Some(t),
@@ -3139,6 +3339,28 @@ fn lower_stmt_at(
                 },
                 None => None,
             };
+            if let Some(PrecResExpr::Call { base, args }) = &decl.assign_val
+                && let PrecResExpr::Ref(callee) = &**base
+            {
+                let has_inouts = low
+                    .syms
+                    .funcs
+                    .get(anumspan_to_str(callee))
+                    .is_some_and(|sig| sig.inouts().next().is_some());
+                if has_inouts {
+                    return crate::ir_match::inline_call_single_with_inouts(
+                        low,
+                        callee,
+                        args,
+                        &decl.head_name(),
+                        declared.as_ref(),
+                        decl.is_mutable,
+                        env,
+                        sink,
+                    );
+                }
+            }
+
             if declared.as_ref().is_some_and(|t| t.is_memory()) {
                 sink.push(
                     Diag::error(
@@ -3186,11 +3408,47 @@ fn lower_stmt_at(
                 }
             }
             let ty = low.ty_of(value);
-            low.values[value.0 as usize].name.get_or_insert(name.clone());
-            env.insert(
-                name,
-                Binding { value: Some(value), ty, is_output: false, is_mutable: decl.is_mutable },
-            );
+            if name != "_" {
+                low.values[value.0 as usize].name.get_or_insert(name.clone());
+                env.insert(
+                    name,
+                    Binding { value: Some(value), ty, is_output: false, is_mutable: decl.is_mutable },
+                );
+            }
+            Some(())
+        }
+
+        PrecResInnerStmt::ConstDecl(c) => {
+            let name = anumspan_to_str(&c.name).to_string();
+            let (val, width) = match const_eval_folded_with(&c.value, low.syms) {
+                Ok(folded) => folded,
+                Err(_) => {
+                    let v = lower_expr(low, &c.value, env, sink)?;
+                    match low.values[v.0 as usize].op {
+                        Op::Const(k) => {
+                            let w = if low.values[v.0 as usize].unsized_literal {
+                                None
+                            } else {
+                                Some(low.ty_of(v).bit_width())
+                            };
+                            (k, w)
+                        }
+                        _ => {
+                            sink.err_at(
+                                &c.name,
+                                format!("const `{}` must be a compile-time constant", name),
+                            );
+                            return None;
+                        }
+                    }
+                }
+            };
+            let ty = Ty::UInt(width.unwrap_or_else(|| bits_for(val)));
+            let id = low.emit(ty.clone(), Op::Const(val));
+            if width.is_none() {
+                low.mark_unsized_literal(id);
+            }
+            env.insert(name, Binding::constant(id, ty));
             Some(())
         }
 
@@ -3285,9 +3543,60 @@ fn lower_stmt_at(
                 }
             };
 
+            // Plain assignment `target = f(inout_arg, ...)` where `f` also has
+            // `inout` parameters: run the call in statement position so the
+            // `inout` arguments write back to `env`, then assign its result.
+            if assign.kind == crate::lex::AssignStmtKind::PlainAssign
+                && path.steps.is_empty()
+                && let PrecResExpr::Call { base, args } = &assign.rvalue
+                && let PrecResExpr::Ref(callee) = &**base
+                && low
+                    .syms
+                    .funcs
+                    .get(anumspan_to_str(callee))
+                    .is_some_and(|sig| sig.inouts().next().is_some())
+            {
+                let mut value = crate::ir_match::inline_call_value_with_inouts(
+                    low, callee, args, env, sink,
+                )?;
+                let have = low.ty_of(value);
+                if have != base_ty {
+                    match low.coerce_const(value, &base_ty) {
+                        Some(v) => value = v,
+                        None => {
+                            sink.push(
+                                Diag::error(
+                                    low.span(&target),
+                                    format!(
+                                        "cannot assign `{}` to `{}`, which is `{}`",
+                                        have.display(),
+                                        name,
+                                        base_ty.display()
+                                    ),
+                                )
+                                .with_note(cast_hint(&have, &base_ty)),
+                            );
+                            return None;
+                        }
+                    }
+                }
+                if let Some(b) = env.get_mut(&name) {
+                    b.value = Some(value);
+                }
+                return Some(());
+            }
+
             let current = env.get(&name).and_then(|b| b.value);
-            let new_base =
-                splice_path(low, &base_ty, current, &path.steps, rvalue, &target, env, sink)?;
+            let new_base = splice_path(
+                low,
+                &base_ty,
+                current,
+                &path.steps,
+                SpliceRhs::Expr(rvalue),
+                &target,
+                env,
+                sink,
+            )?;
 
             if let Some(b) = env.get_mut(&name) {
                 b.value = Some(new_base);
@@ -3354,10 +3663,19 @@ fn lower_stmt_at(
                             );
                             return None;
                         }
-                        Some(low.emit(
-                            tt,
-                            Op::Mux { cond, then_val: t, else_val: e },
-                        ))
+                        if tt == Ty::BOOL && low.const_of(t) == Some(1) && low.const_of(e) == Some(0) {
+                            Some(cond)
+                        } else if tt == Ty::BOOL
+                            && low.const_of(t) == Some(0)
+                            && low.const_of(e) == Some(1)
+                        {
+                            Some(low.emit(Ty::BOOL, Op::Un { op: UnOp::LogNot, arg: cond }))
+                        } else {
+                            Some(low.emit(
+                                tt,
+                                Op::Mux { cond, then_val: t, else_val: e },
+                            ))
+                        }
                     }
                     // Assigned on only one arm. For an output that is a latch,
                     // which combinational hardware cannot express.
@@ -3408,6 +3726,9 @@ fn lower_stmt_at(
                 lower_builtin(low, BuiltinOp::Drop, &call.args, env, sink)?;
                 return Some(());
             }
+            if let PrecResExpr::Builtin(BuiltinOp::StaticAssert) = &call.base {
+                return lower_static_assert(low, &call.args, env, sink);
+            }
             let checking = match &call.base {
                 PrecResExpr::Builtin(BuiltinOp::Assert) => Some(false),
                 PrecResExpr::Builtin(BuiltinOp::Fatal) => Some(true),
@@ -3436,10 +3757,83 @@ fn lower_stmt_at(
             None
         }
 
-        PrecResInnerStmt::ReturnStmt(_) => {
-            // Results leave through `out` parameters, so a bare `return` is a
-            // no-op terminator and a returning one has nowhere to go.
-            Some(())
+        PrecResInnerStmt::ReturnStmt(expr) => {
+            let Some(ctx) = low.return_stack.last().cloned() else {
+                // Outside a `fun` (e.g. a bare `return` in a process/sequence).
+                if expr.is_some() {
+                    sink.err_span(
+                        low.here(),
+                        "`return <expr>` is only valid inside a `fun` with a `->` return type",
+                    );
+                    return None;
+                }
+                return Some(());
+            };
+            match (&ctx.ret_ty, expr) {
+                (Some(want_ty), Some(e)) => {
+                    let ret_var = ctx.ret_var.as_ref().expect("ret_var exists when ret_ty is Some");
+                    let mut val = lower_expr_expecting(low, e, Some(want_ty), env, sink)?;
+                    let have = low.ty_of(val);
+                    if have != *want_ty {
+                        match low.coerce_const(val, want_ty) {
+                            Some(v) => val = v,
+                            None => {
+                                sink.push(
+                                    Diag::error(
+                                        low.here(),
+                                        format!(
+                                            "`{}` returns `{}` but `return` produced `{}`",
+                                            ctx.fn_name,
+                                            want_ty.display(),
+                                            have.display()
+                                        ),
+                                    )
+                                    .with_note(cast_hint(&have, want_ty)),
+                                );
+                                return None;
+                            }
+                        }
+                    }
+                    if let Some(b) = env.get_mut(ret_var) {
+                        b.value = Some(val);
+                    }
+                    if let Some(b) = env.get_mut(&ctx.done_var) {
+                        b.value = ctx.done_true;
+                    }
+                    Some(())
+                }
+                (Some(want_ty), None) => {
+                    sink.err_span(
+                        low.here(),
+                        format!(
+                            "`{}` returns `{}` and needs a value after `return`",
+                            ctx.fn_name,
+                            want_ty.display()
+                        ),
+                    );
+                    None
+                }
+                (None, Some(_)) => {
+                    sink.push(
+                        Diag::error(
+                            low.here(),
+                            format!(
+                                "`{}` has no `->` return type, so `return` cannot take a value",
+                                ctx.fn_name
+                            ),
+                        )
+                        .with_note("add `-> <Type>` to the function signature, or assign an `out` parameter"),
+                    );
+                    None
+                }
+                (None, None) => {
+                    let (dt, _, done_var) = low.ensure_return_done(env);
+                    if let Some(b) = env.get_mut(&done_var) {
+                        b.value = Some(dt);
+                    }
+                    Some(())
+                }
+            }
         }
 
         PrecResInnerStmt::MatchStmt(m) => crate::ir_match::lower_match(low, m, env, sink),
@@ -3519,21 +3913,45 @@ fn lower_stmt_at(
             }
 
             let shadowed = env.get(&name).cloned();
-            for i in lo..hi {
-                // Typed as narrowly as the value allows, which is what an
-                // unsized literal does -- so `acc + i` adopts `acc`'s width
-                // rather than demanding a cast at every use.
-                let ty = Ty::UInt(ty::bits_for(i));
-                let v = low.emit(ty.clone(), Op::Const(i));
-                // Unsized in the same sense a bare `1` is: it names no width,
-                // so it may take one from whatever it is used with.
-                low.mark_unsized_literal(v);
-                // Deliberately unnamed: a named value gets its own `wire`, and
-                // eight wires holding the numbers 0 to 7 is not what anybody
-                // wants to read in the output.
-                env.insert(name.clone(), Binding::constant(v, ty));
-                lower_stmts(low, body, env, sink)?;
+            fn lower_for_range(
+                low: &mut Lowerer,
+                name: &str,
+                lo: u128,
+                hi: u128,
+                body: &[PrecResInnerStmt],
+                env: &mut Env,
+                sink: &mut DiagSink,
+            ) -> Option<()> {
+                for i in lo..hi {
+                    if let Some(ctx) = low.return_stack.last().cloned()
+                        && let (Some(done_true), Some(done_false)) = (ctx.done_true, ctx.done_false)
+                    {
+                        let cur_done = env.get(&ctx.done_var).and_then(|b| b.value);
+                        if cur_done == Some(done_true) {
+                            break;
+                        }
+                        if let Some(done_val) = cur_done
+                            && done_val != done_false
+                        {
+                            return lower_guarded_by_return(
+                                low,
+                                done_val,
+                                &ctx,
+                                env,
+                                sink,
+                                |low, env, sink| lower_for_range(low, name, i, hi, body, env, sink),
+                            );
+                        }
+                    }
+                    let ty = Ty::UInt(ty::bits_for(i));
+                    let v = low.emit(ty.clone(), Op::Const(i));
+                    low.mark_unsized_literal(v);
+                    env.insert(name.to_string(), Binding::constant(v, ty));
+                    lower_stmts(low, body, env, sink)?;
+                }
+                Some(())
             }
+            let res = lower_for_range(low, &name, lo, hi, body, env, sink);
             match shadowed {
                 Some(b) => {
                     env.insert(name, b);
@@ -3542,7 +3960,7 @@ fn lower_stmt_at(
                     env.remove(&name);
                 }
             }
-            Some(())
+            res
         }
     }
 }
@@ -3620,13 +4038,18 @@ pub(crate) struct LvaluePath {
 /// is an error exactly when a step narrows the write to part of the base, since
 /// the bits outside it have to come from somewhere; a whole-base assignment does
 /// not read it and does not care.
+enum SpliceRhs<'a> {
+    Expr(&'a PrecResExpr),
+    Value(ValueId),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn splice_path(
     low: &mut Lowerer,
     base_ty: &Ty,
     current: Option<ValueId>,
     steps: &[LvalueStep],
-    rvalue: &PrecResExpr,
+    rvalue: SpliceRhs<'_>,
     target: &AlphanumSpan,
     env: &Env,
     sink: &mut DiagSink,
@@ -3672,7 +4095,7 @@ fn splice_path(
                 // of an unrolled `for`. Both arrive as an `Op::Const`
                 // and must not cost a mux tree, so the fallback lowers
                 // once and asks.
-                let konst = match const_eval(index) {
+                let konst = match const_eval_with(index, low.syms) {
                     Ok(k) => Some(k),
                     Err(_) => {
                         let idx = lower_expr(low, index, env, sink)?;
@@ -3766,7 +4189,10 @@ fn splice_path(
         offset += lo;
     }
 
-    let mut value = lower_expr_expecting(low, rvalue, Some(&want), env, sink)?;
+    let mut value = match rvalue {
+        SpliceRhs::Expr(e) => lower_expr_expecting(low, e, Some(&want), env, sink)?,
+        SpliceRhs::Value(v) => v,
+    };
     let have = low.ty_of(value);
     if have != want {
         match low.coerce_const(value, &want) {
@@ -3918,6 +4344,117 @@ pub fn lower_expr_expecting(
     env: &Env,
     sink: &mut DiagSink,
 ) -> Option<ValueId> {
+    // `.Variant` -- type-directed bare enum variant shorthand.
+    if let PrecResExpr::DotVariant(vspan) = expr {
+        let Some(Ty::Enum { name: enum_name, .. }) = want else {
+            let vname = anumspan_to_str(vspan);
+            sink.push(
+                Diag::error(
+                    low.span_of(vspan),
+                    format!("`.{}` needs an expected enum type from its context", vname),
+                )
+                .with_note(format!(
+                    "annotate the binding (`let x: MyEnum = .{}`) or qualify it (`MyEnum::{}`)",
+                    vname, vname
+                )),
+            );
+            return None;
+        };
+        let vname = anumspan_to_str(vspan);
+        let Some((def, discriminant)) = low.syms.lookup_variant_in(enum_name, vname) else {
+            let known: Vec<&str> = low
+                .syms
+                .enums
+                .get(enum_name)
+                .map(|d| d.variants.iter().map(|(n, _)| n.as_str()).collect())
+                .unwrap_or_default();
+            sink.push(
+                Diag::error(
+                    low.span_of(vspan),
+                    format!("`{}` is not a variant of `{}`", vname, enum_name),
+                )
+                .with_note(format!("expected one of: {}", known.join(", "))),
+            );
+            return None;
+        };
+        let def = def.clone();
+        return build_bare_enum_value_for(low, &def, vspan, discriminant, sink);
+    }
+
+    // `.Variant(payload)` -- type-directed enum variant constructor shorthand.
+    if let PrecResExpr::Call { base, args } = expr
+        && let PrecResExpr::DotVariant(vspan) = &**base
+    {
+        let Some(Ty::Enum { name: enum_name, .. }) = want else {
+            let vname = anumspan_to_str(vspan);
+            sink.push(
+                Diag::error(
+                    low.span_of(vspan),
+                    format!("`.{}(..)` needs an expected enum type from its context", vname),
+                )
+                .with_note(format!(
+                    "annotate the binding (`let x: MyEnum = .{}(..)`) or qualify it (`MyEnum::{}(..)`)",
+                    vname, vname
+                )),
+            );
+            return None;
+        };
+        let vname = anumspan_to_str(vspan);
+        let Some((def, discriminant)) = low.syms.lookup_variant_in(enum_name, vname) else {
+            let known: Vec<&str> = low
+                .syms
+                .enums
+                .get(enum_name)
+                .map(|d| d.variants.iter().map(|(n, _)| n.as_str()).collect())
+                .unwrap_or_default();
+            sink.push(
+                Diag::error(
+                    low.span_of(vspan),
+                    format!("`{}` is not a variant of `{}`", vname, enum_name),
+                )
+                .with_note(format!("expected one of: {}", known.join(", "))),
+            );
+            return None;
+        };
+        let def = def.clone();
+        return build_enum_value_for(low, &def, vspan, discriminant, args, env, sink);
+    }
+
+    // Disambiguate a shared bare variant name (`None` / `Some(x)`) when the
+    // expected enum type identifies which enum owns it.
+    if let PrecResExpr::Ref(span) = expr
+        && !env.contains_key(anumspan_to_str(span))
+        && let Some(Ty::Enum { name: enum_name, .. }) = want
+        && let Some((def, discriminant)) = low.syms.lookup_variant_in(enum_name, anumspan_to_str(span))
+    {
+        let def = def.clone();
+        return build_bare_enum_value_for(low, &def, span, discriminant, sink);
+    }
+    if let PrecResExpr::Call { base, args } = expr
+        && let PrecResExpr::Ref(span) = &**base
+        && let Some(Ty::Enum { name: enum_name, .. }) = want
+        && let Some((def, discriminant)) = low.syms.lookup_variant_in(enum_name, anumspan_to_str(span))
+    {
+        let def = def.clone();
+        return build_enum_value_for(low, &def, span, discriminant, args, env, sink);
+    }
+
+    // Propagate expected type into ternary `if c then a else b` (and multiline
+    // block-wrapped `if`), so `let x: Opt = if ok then .Some(v) else .None`
+    // works directly.
+    if let PrecResExpr::Call { base, args } = expr
+        && let PrecResExpr::Builtin(BuiltinOp::Select) = &**base
+        && args.len() == 3
+    {
+        return lower_select(low, &args[0], &args[1], &args[2], want, env, sink);
+    }
+    if let PrecResExpr::StmtBlock(block) = expr
+        && let [PrecResInnerStmt::IfThenElse(ite)] = &block.components[..]
+        && let Some(else_case) = &ite.else_case
+    {
+        return lower_select(low, &ite.condition, &ite.then_case, else_case, want, env, sink);
+    }
+
     if let PrecResExpr::Call { base, args } = expr
         && let PrecResExpr::Builtin(b) = &**base {
             match b {
@@ -3984,49 +4521,38 @@ pub fn lower_expr(
     match expr {
         PrecResExpr::Ref(span) => {
             let name = anumspan_to_str(span);
-            // A local shadows a variant, so the environment is consulted first.
+            // A local shadows a variant or global const, so `env` is checked first.
             let is_local = env.contains_key(name);
-            if !is_local
-                && let Some((def, discriminant)) = low.syms.lookup_variant(name) {
-                    // A variant that carries something is not a value until it
-                    // is given one. `Read` alone would be `Read` with an
-                    // undefined address, which is exactly the bug the payload
-                    // exists to prevent.
-                    if let Some(payload) = def.payload_of(name) {
-                        let (enum_name, payload) = (def.name.clone(), payload.display());
-                        sink.push(
-                            Diag::error(
-                                low.span_of(span),
-                                format!("`{}` carries a `{}`, so it needs one", name, payload),
-                            )
-                            .with_note(format!(
-                                "write `{}(<{}>)`; a bare `{}` would leave the payload undefined and `{}` gives no way to say it is",
-                                name, payload, name, enum_name
-                            )),
-                        );
-                        return None;
-                    }
-                    let ty = def.ty();
-                    let whole = match def.bare_value(discriminant) {
-                        Some(w) => w,
-                        None => {
-                            sink.push(
-                                Diag::error(
-                                    low.span_of(span),
-                                    format!(
-                                        "`{}` is {} bits wide, which is wider than a constant can be",
-                                        def.name, def.width
-                                    ),
-                                )
-                                .with_note(
-                                    "a compile-time constant is held in 128 bits; narrow the widest payload so the tag still fits above it",
-                                ),
-                            );
-                            return None;
-                        }
-                    };
-                    return Some(low.emit(ty, Op::Const(whole)));
+            if !is_local {
+                if let Some((def, discriminant)) = low.syms.lookup_variant(name) {
+                    let def = def.clone();
+                    return build_bare_enum_value_for(low, &def, span, discriminant, sink);
                 }
+                if let Some(owners) = low.syms.variant_owners_of(name)
+                    && owners.len() > 1
+                {
+                    let list = owners.join("`, `");
+                    sink.push(
+                        Diag::error(
+                            low.span_of(span),
+                            format!("`{}` is a variant of more than one enum (`{}`)", name, list),
+                        )
+                        .with_note(format!(
+                            "qualify it as `{}::{}`, or write `.{}` where the enum type is known",
+                            owners[0], name, name
+                        )),
+                    );
+                    return None;
+                }
+                if let Some(&(val, width)) = low.syms.consts.get(name) {
+                    let ty = Ty::UInt(width.unwrap_or_else(|| bits_for(val)));
+                    let id = low.emit(ty, Op::Const(val));
+                    if width.is_none() {
+                        low.mark_unsized_literal(id);
+                    }
+                    return Some(id);
+                }
+            }
             match env.get(name) {
                 Some(Binding { value: Some(v), .. }) => Some(*v),
                 Some(Binding { is_output: true, .. }) => {
@@ -4164,31 +4690,159 @@ pub fn lower_expr(
             }
         }
 
+        PrecResExpr::DotVariant(vspan) => {
+            let vname = anumspan_to_str(vspan);
+            sink.push(
+                Diag::error(
+                    low.span_of(vspan),
+                    format!("`.{}` needs an expected enum type from its context", vname),
+                )
+                .with_note(format!(
+                    "annotate the binding (`let x: MyEnum = .{}`) or qualify it (`MyEnum::{}`)",
+                    vname, vname
+                )),
+            );
+            None
+        }
+
+        PrecResExpr::Path { base, member } => {
+            let enum_span = match &**base {
+                PrecResExpr::Ref(n) => n,
+                _ => {
+                    sink.err_at(member, "expected an enum name before `::`");
+                    return None;
+                }
+            };
+            let enum_name = anumspan_to_str(enum_span);
+            let vname = anumspan_to_str(member);
+            // Resolve type aliases too (`type MyOpt = OptU8; MyOpt::None`).
+            let resolved_enum = match low.syms.lookup_type(enum_name) {
+                Some(Ty::Enum { name, .. }) => name,
+                _ => {
+                    sink.err_at(enum_span, format!("`{}` is not an enum", enum_name));
+                    return None;
+                }
+            };
+            let Some((def, discriminant)) = low.syms.lookup_variant_in(&resolved_enum, vname) else {
+                let known: Vec<&str> = low
+                    .syms
+                    .enums
+                    .get(&resolved_enum)
+                    .map(|d| d.variants.iter().map(|(n, _)| n.as_str()).collect())
+                    .unwrap_or_default();
+                sink.push(
+                    Diag::error(
+                        low.span_of(member),
+                        format!("`{}` is not a variant of `{}`", vname, resolved_enum),
+                    )
+                    .with_note(format!("expected one of: {}", known.join(", "))),
+                );
+                return None;
+            };
+            let def = def.clone();
+            build_bare_enum_value_for(low, &def, member, discriminant, sink)
+        }
+
+        PrecResExpr::Turbofish { base, .. } => {
+            let sp = expr_anchor(base)
+                .map(|a| low.span_of(&a))
+                .unwrap_or_else(|| low.here());
+            sink.err_span(sp, "unresolved generic arguments `::<...>`");
+            None
+        }
+
+        PrecResExpr::WidthOf(ty_expr) => match resolve_type_expr(ty_expr, low.syms) {
+            Ok(ty) => {
+                let w = ty.bit_width() as u128;
+                let id = low.emit(Ty::UInt(bits_for(w)), Op::Const(w));
+                low.mark_unsized_literal(id);
+                Some(id)
+            }
+            Err(e) => {
+                sink.err_span(low.here(), e.message());
+                None
+            }
+        },
+
         PrecResExpr::Call { base, args } => {
             match &**base {
                 PrecResExpr::Builtin(op) => lower_builtin(low, *op, args, env, sink),
+                PrecResExpr::Path { base: enum_base, member } => {
+                    let enum_span = match &**enum_base {
+                        PrecResExpr::Ref(n) => n,
+                        _ => {
+                            sink.err_at(member, "expected an enum name before `::`");
+                            return None;
+                        }
+                    };
+                    let enum_name = anumspan_to_str(enum_span);
+                    let vname = anumspan_to_str(member);
+                    let resolved_enum = match low.syms.lookup_type(enum_name) {
+                        Some(Ty::Enum { name, .. }) => name,
+                        _ => {
+                            sink.err_at(enum_span, format!("`{}` is not an enum", enum_name));
+                            return None;
+                        }
+                    };
+                    let Some((def, discriminant)) = low.syms.lookup_variant_in(&resolved_enum, vname) else {
+                        let known: Vec<&str> = low
+                            .syms
+                            .enums
+                            .get(&resolved_enum)
+                            .map(|d| d.variants.iter().map(|(n, _)| n.as_str()).collect())
+                            .unwrap_or_default();
+                        sink.push(
+                            Diag::error(
+                                low.span_of(member),
+                                format!("`{}` is not a variant of `{}`", vname, resolved_enum),
+                            )
+                            .with_note(format!("expected one of: {}", known.join(", "))),
+                        );
+                        return None;
+                    };
+                    let def = def.clone();
+                    build_enum_value_for(low, &def, member, discriminant, args, env, sink)
+                }
+                PrecResExpr::DotVariant(vspan) => {
+                    let vname = anumspan_to_str(vspan);
+                    sink.push(
+                        Diag::error(
+                            low.span_of(vspan),
+                            format!("`.{}(..)` needs an expected enum type from its context", vname),
+                        )
+                        .with_note(format!(
+                            "annotate the binding (`let x: MyEnum = .{}(..)`) or qualify it (`MyEnum::{}(..)`)",
+                            vname, vname
+                        )),
+                    );
+                    None
+                }
                 PrecResExpr::Ref(name) => {
-                    // `MyStruct(a, b)` builds a struct. Call syntax is reused
-                    // so the grammar needs no separate literal form, and a
-                    // struct name cannot also be a function name because the
-                    // symbol table rejects duplicates.
-                    // `Read(addr)` builds an enum value: the tag in the high
-                    // bits, the payload below it. Call syntax again, for the
-                    // same reason, and a variant name cannot also be a
-                    // function name because the symbol table rejects that too.
-                    let is_variant = low.syms.lookup_variant(anumspan_to_str(name)).is_some();
-                    if is_variant {
-                        return build_enum_value(low, name, args, env, sink);
+                    let n = anumspan_to_str(name);
+                    if let Some((def, discriminant)) = low.syms.lookup_variant(n) {
+                        let def = def.clone();
+                        return build_enum_value_for(low, &def, name, discriminant, args, env, sink);
                     }
-                    let is_struct = low
-                        .syms
-                        .structs
-                        .contains_key(anumspan_to_str(name));
-                    if is_struct {
-                        build_struct_value(low, name, args, env, sink)
-                    } else {
-                        crate::ir_match::inline_call(low, name, args, env, sink)
+                    if let Some(owners) = low.syms.variant_owners_of(n)
+                        && owners.len() > 1
+                    {
+                        let list = owners.join("`, `");
+                        sink.push(
+                            Diag::error(
+                                low.span_of(name),
+                                format!("`{}` is a variant of more than one enum (`{}`)", n, list),
+                            )
+                            .with_note(format!(
+                                "qualify it as `{}::{}(..)`, or write `.{}(..)` where the enum type is known",
+                                owners[0], n, n
+                            )),
+                        );
+                        return None;
                     }
+                    if let Some(Ty::Struct { name: struct_name, .. }) = low.syms.lookup_type(n) {
+                        return build_struct_value_named(low, &struct_name, name, args, env, sink);
+                    }
+                    crate::ir_match::inline_call(low, name, args, env, sink)
                 }
                 _ => {
                     sink.err_span(
@@ -4254,7 +4908,7 @@ fn range_bound(
     end: &PrecResExpr,
     which: &str,
 ) -> Option<u128> {
-    match const_eval(end) {
+    match const_eval_with(end, low.syms) {
         Ok(v) => Some(v),
         Err(e) => {
             let mut diag =
@@ -4325,7 +4979,7 @@ fn lower_array_index(
         let k = k as u32;
         Some(low.emit(elem.clone(), Op::Slice { arg: base, hi: (k + 1) * w - 1, lo: k * w }))
     };
-    if let Ok(k) = const_eval(&sub.index) {
+    if let Ok(k) = const_eval_with(&sub.index, low.syms) {
         return element(low, sink, k);
     }
 
@@ -4465,7 +5119,7 @@ fn lower_subscript(
     }
 
     // `x[k]` -- a single bit, constant index.
-    if let Ok(k) = const_eval(&sub.index) {
+    if let Ok(k) = const_eval_with(&sub.index, low.syms) {
         let bit_is_in_bounds = k < base_w as u128;
         if !bit_is_in_bounds {
             sink.err_span(
@@ -4732,7 +5386,16 @@ fn lower_memory_assign(
     // the second read looking at an address and data it had just installed.
     let old = lower_mem_read_at(low, ix, addr, env);
     let merged =
-        splice_path(low, &elem, Some(old), within_element, &assign.rvalue, target, env, sink)?;
+        splice_path(
+            low,
+            &elem,
+            Some(old),
+            within_element,
+            SpliceRhs::Expr(&assign.rvalue),
+            target,
+            env,
+            sink,
+        )?;
     put_mem_write(low, ix, addr, merged, env);
     Some(())
 }
@@ -4808,6 +5471,242 @@ fn put_mem_write(low: &mut Lowerer, ix: usize, addr: ValueId, value: ValueId, en
     env.insert(we_key, Binding::constant(one, Ty::BOOL));
     env.insert(addr_key, Binding::constant(addr, Ty::UInt(addr_width)));
     env.insert(data_key, Binding::constant(value, elem));
+}
+
+/// Writes `produced` back into an arbitrary lvalue (`x`, `x.f`, `arr[k]`, ...)
+/// on behalf of an `inout` parameter (including `inout self` methods).
+pub(crate) fn write_back_lvalue_pub(
+    low: &mut Lowerer,
+    lvalue: &PrecResExpr,
+    produced: ValueId,
+    callee: &AlphanumSpan,
+    param_name: &str,
+    env: &mut Env,
+    sink: &mut DiagSink,
+) -> Option<()> {
+    let Some(path) = lvalue_path(lvalue) else {
+        sink.push(
+            Diag::error(
+                low.span_of(callee),
+                format!(
+                    "argument for `inout` parameter `{}` has to be a variable or assignable field/element",
+                    param_name
+                ),
+            )
+            .with_note(format!(
+                "`{}` is written back to whatever is passed for it",
+                param_name
+            )),
+        );
+        return None;
+    };
+    let base_name = anumspan_to_str(&path.base).to_string();
+    let (base_ty, is_writable) = match env.get(&base_name) {
+        Some(b) => (b.ty.clone(), b.is_mutable || b.is_output),
+        None => {
+            sink.err_at(&path.base, format!("`{}` is not declared", base_name));
+            return None;
+        }
+    };
+    if !is_writable {
+        sink.push(
+            Diag::error(
+                low.span_of(&path.base),
+                format!("`{}` is a `let` binding and cannot be assigned", base_name),
+            )
+            .with_note("an `inout` argument is written to; declare it `var`"),
+        );
+        return None;
+    }
+    if base_ty.is_memory() {
+        sink.err_at(
+            &path.base,
+            format!("`{}` is a memory and cannot be passed as an `inout` value", base_name),
+        );
+        return None;
+    }
+    let current = env.get(&base_name).and_then(|b| b.value);
+    let new_base = splice_path(
+        low,
+        &base_ty,
+        current,
+        &path.steps,
+        SpliceRhs::Value(produced),
+        &path.base,
+        env,
+        sink,
+    )?;
+    if let Some(b) = env.get_mut(&base_name) {
+        b.value = Some(new_base);
+    }
+    Some(())
+}
+
+/// Extracts individual `u1` bits from a bitmask (`u<W>` or `[u1; W]`), returning
+/// `(bits_lsb_first, width)`.
+fn extract_mask_bits(
+    low: &mut Lowerer,
+    mask_id: ValueId,
+    op_name: &str,
+    sink: &mut DiagSink,
+) -> Option<(Vec<ValueId>, u32)> {
+    let ty = low.ty_of(mask_id);
+    let width = match &ty {
+        Ty::UInt(w) => *w,
+        Ty::Array(elem, len) if **elem == Ty::UInt(1) => *len,
+        _ => {
+            sink.err_span(
+                low.here(),
+                format!(
+                    "`{}` expects a bitmask `u<W>` or `[u1; W]`, found `{}`",
+                    op_name,
+                    ty.display()
+                ),
+            );
+            return None;
+        }
+    };
+    let mut bits = Vec::with_capacity(width as usize);
+    for i in 0..width {
+        bits.push(low.emit(Ty::BOOL, Op::Slice { arg: mask_id, hi: i, lo: i }));
+    }
+    Some((bits, width))
+}
+
+/// Lowers `let (idx, found) = @first_one(mask)` or `@last_one(mask)` into a
+/// balanced O(log W) binary-tree priority encoder with zero adders.
+fn lower_priority_enc_binding(
+    low: &mut Lowerer,
+    decl: &crate::parse::VarDeclStmt,
+    is_last: bool,
+    args: &[PrecResExpr],
+    env: &mut Env,
+    sink: &mut DiagSink,
+) -> Option<()> {
+    let op_name = if is_last { "@last_one" } else { "@first_one" };
+    if decl.names().len() != 2 {
+        sink.err_at(
+            &decl.head_name(),
+            format!(
+                "`{}` produces 2 values `(index, found)` but {} name(s) were bound",
+                op_name,
+                decl.names().len()
+            ),
+        );
+        return None;
+    }
+    if args.len() != 1 {
+        sink.err_at(
+            &decl.head_name(),
+            format!("`{}` takes 1 argument (a bitmask `u<W>` or `[u1; W]`)", op_name),
+        );
+        return None;
+    }
+    let mask_id = lower_expr(low, &args[0], env, sink)?;
+    let (bits, width) = extract_mask_bits(low, mask_id, op_name, sink)?;
+
+    let (idx_val, found_val) = if width == 1 {
+        let zero = low.emit(Ty::UInt(1), Op::Const(0));
+        (zero, bits[0])
+    } else {
+        fn build_tree(
+            low: &mut Lowerer,
+            bits: &[ValueId],
+            lo: usize,
+            size: usize,
+            is_last: bool,
+        ) -> Option<(ValueId, Option<ValueId>)> {
+            if lo >= bits.len() {
+                return None;
+            }
+            if size == 1 {
+                return Some((bits[lo], None));
+            }
+            let half = size / 2;
+            let child_w = half.trailing_zeros();
+            let left = build_tree(low, bits, lo, half, is_last);
+            let right = build_tree(low, bits, lo + half, half, is_last);
+            match (left, right) {
+                (None, None) => None,
+                (Some((lf, lidx)), None) => {
+                    let zero1 = low.emit(Ty::BOOL, Op::Const(0));
+                    let idx = match lidx {
+                        None => zero1,
+                        Some(li) => {
+                            low.emit(Ty::UInt(child_w + 1), Op::Concat(vec![zero1, li]))
+                        }
+                    };
+                    Some((lf, Some(idx)))
+                }
+                (Some((lf, lidx)), Some((rf, ridx))) => {
+                    let found = low.emit(Ty::BOOL, Op::Bin { op: BinOp::Or, lhs: lf, rhs: rf });
+                    let idx = if !is_last {
+                        let not_lf = low.emit(Ty::BOOL, Op::Un { op: UnOp::LogNot, arg: lf });
+                        let hi_bit =
+                            low.emit(Ty::BOOL, Op::Bin { op: BinOp::And, lhs: not_lf, rhs: rf });
+                        match (lidx, ridx) {
+                            (None, None) => hi_bit,
+                            (Some(li), Some(ri)) => {
+                                let lo_bits = low.emit(
+                                    Ty::UInt(child_w),
+                                    Op::Mux { cond: lf, then_val: li, else_val: ri },
+                                );
+                                low.emit(Ty::UInt(child_w + 1), Op::Concat(vec![hi_bit, lo_bits]))
+                            }
+                            _ => unreachable!("sibling subtrees have equal width"),
+                        }
+                    } else {
+                        let hi_bit = rf;
+                        match (lidx, ridx) {
+                            (None, None) => hi_bit,
+                            (Some(li), Some(ri)) => {
+                                let lo_bits = low.emit(
+                                    Ty::UInt(child_w),
+                                    Op::Mux { cond: rf, then_val: ri, else_val: li },
+                                );
+                                low.emit(Ty::UInt(child_w + 1), Op::Concat(vec![hi_bit, lo_bits]))
+                            }
+                            _ => unreachable!("sibling subtrees have equal width"),
+                        }
+                    };
+                    Some((found, Some(idx)))
+                }
+                (None, Some(_)) => unreachable!("mask bits are contiguous from 0"),
+            }
+        }
+        let pow2 = (width as usize).next_power_of_two();
+        let (found, idx) = build_tree(low, &bits, 0, pow2, is_last).expect("width >= 2");
+        (idx.expect("pow2 >= 2 produces an index"), found)
+    };
+
+    let idx_ty = low.ty_of(idx_val);
+    let idx_name = anumspan_to_str(&decl.names()[0]).to_string();
+    let found_name = anumspan_to_str(&decl.names()[1]).to_string();
+    if idx_name != "_" {
+        low.values[idx_val.0 as usize].name.get_or_insert(idx_name.clone());
+        env.insert(
+            idx_name,
+            Binding {
+                value: Some(idx_val),
+                ty: idx_ty,
+                is_output: false,
+                is_mutable: decl.is_mutable,
+            },
+        );
+    }
+    if found_name != "_" {
+        low.values[found_val.0 as usize].name.get_or_insert(found_name.clone());
+        env.insert(
+            found_name,
+            Binding {
+                value: Some(found_val),
+                ty: Ty::BOOL,
+                is_output: false,
+                is_mutable: decl.is_mutable,
+            },
+        );
+    }
+    Some(())
 }
 
 fn lower_builtin(
@@ -4968,6 +5867,126 @@ fn lower_builtin(
     // Casts take a value and a constant width, so the width argument is folded
     // rather than lowered.
     match op {
+        Zeroed => {
+            sink.push(
+                Diag::error(
+                    low.here(),
+                    "`@zeroed()` needs a known type from its context",
+                )
+                .with_note("annotate the binding (`let x: T = @zeroed()`) or compare/assign it against a typed value"),
+            );
+            return None;
+        }
+        FirstOne | LastOne => {
+            let name = if op == LastOne { "@last_one" } else { "@first_one" };
+            sink.push(
+                Diag::error(
+                    low.here(),
+                    format!("`{}` produces two values `(index, found)` and must be bound with a tuple", name),
+                )
+                .with_note(format!("write `let (idx, found) = {}(mask)`", name)),
+            );
+            return None;
+        }
+        OneHotMux => {
+            if args.len() != 2 {
+                sink.err_span(
+                    low.here(),
+                    "`@onehot_mux` takes two arguments: `(mask, array)`",
+                );
+                return None;
+            }
+            let mask_id = lower_expr(low, &args[0], env, sink)?;
+            let arr_id = lower_expr(low, &args[1], env, sink)?;
+            let (bits, mask_w) = extract_mask_bits(low, mask_id, "@onehot_mux", sink)?;
+            let arr_ty = low.ty_of(arr_id);
+            let (elem_ty, arr_len) = match arr_ty {
+                Ty::Array(e, n) => (*e, n),
+                Ty::Mem { .. } => {
+                    sink.err_span(
+                        low.here(),
+                        "`@onehot_mux` requires a packed array `[T; N]`, not a memory",
+                    );
+                    return None;
+                }
+                other => {
+                    sink.err_span(
+                        low.here(),
+                        format!(
+                            "`@onehot_mux` expects a packed array `[T; N]` as its second argument, found `{}`",
+                            other.display()
+                        ),
+                    );
+                    return None;
+                }
+            };
+            if mask_w != arr_len {
+                sink.err_span(
+                    low.here(),
+                    format!(
+                        "`@onehot_mux` mask width ({}) does not match array length ({})",
+                        mask_w, arr_len
+                    ),
+                );
+                return None;
+            }
+            let elem_w = elem_ty.bit_width();
+            let zero = low.emit(Ty::UInt(elem_w), Op::Const(0));
+            let mut masked = Vec::with_capacity(arr_len as usize);
+            for (i, &bit) in bits.iter().enumerate() {
+                let lo = (i as u32) * elem_w;
+                let hi = lo + elem_w - 1;
+                let elem_bits = low.emit(Ty::UInt(elem_w), Op::Slice { arg: arr_id, hi, lo });
+                let m = low.emit(
+                    Ty::UInt(elem_w),
+                    Op::Mux { cond: bit, then_val: elem_bits, else_val: zero },
+                );
+                masked.push(m);
+            }
+            fn or_tree(low: &mut Lowerer, vals: &[ValueId], elem_w: u32) -> ValueId {
+                if vals.len() == 1 {
+                    return vals[0];
+                }
+                let mid = vals.len() / 2;
+                let l = or_tree(low, &vals[..mid], elem_w);
+                let r = or_tree(low, &vals[mid..], elem_w);
+                low.emit(Ty::UInt(elem_w), Op::Bin { op: BinOp::Or, lhs: l, rhs: r })
+            }
+            let reduced = or_tree(low, &masked, elem_w);
+            if elem_ty == Ty::UInt(elem_w) {
+                return Some(reduced);
+            }
+            return Some(low.emit(elem_ty, Op::Cast { arg: reduced }));
+        }
+        Popcount => {
+            if args.len() != 1 {
+                sink.err_span(low.here(), "`@popcount` takes one argument: `(mask)`");
+                return None;
+            }
+            let mask_id = lower_expr(low, &args[0], env, sink)?;
+            let (bits, _) = extract_mask_bits(low, mask_id, "@popcount", sink)?;
+            fn add_tree(low: &mut Lowerer, bits: &[ValueId]) -> ValueId {
+                if bits.len() == 1 {
+                    return bits[0];
+                }
+                let mid = bits.len() / 2;
+                let l = add_tree(low, &bits[..mid]);
+                let r = add_tree(low, &bits[mid..]);
+                let out_w = bits_for(bits.len() as u128);
+                let l_ext = if low.ty_of(l).bit_width() < out_w {
+                    low.emit(Ty::UInt(out_w), Op::ZExt { arg: l, to: out_w })
+                } else {
+                    l
+                };
+                let r_ext = if low.ty_of(r).bit_width() < out_w {
+                    low.emit(Ty::UInt(out_w), Op::ZExt { arg: r, to: out_w })
+                } else {
+                    r
+                };
+                low.emit(Ty::UInt(out_w), Op::Bin { op: BinOp::Add, lhs: l_ext, rhs: r_ext })
+            }
+            return Some(add_tree(low, &bits));
+        }
         Zext | Sext | Trunc => {
             let (arg, want_w) = cast_args(low, args, env, sink)?;
             let have = low.ty_of(arg);
@@ -5026,7 +6045,7 @@ fn lower_builtin(
             let arg = lower_expr(low, &args[0], env, sink)?;
             let arg_ty = low.ty_of(arg);
             let total = arg_ty.bit_width();
-            let width = match const_eval(&args[2]) {
+            let width = match const_eval_with(&args[2], low.syms) {
                 Ok(k) => k,
                 Err(e) => {
                     sink.err_span(
@@ -5099,6 +6118,51 @@ fn lower_builtin(
             };
             return Some(low.emit(Ty::UInt(w), Op::Repeat { arg, times }));
         }
+        Clog2 | Bits | IsPow2 => {
+            if args.len() != 1 {
+                sink.err_span(low.here(), "this compile-time builtin takes exactly one argument");
+                return None;
+            }
+            let val = match const_eval_with(&args[0], low.syms) {
+                Ok(k) => k,
+                Err(_) => {
+                    let v = lower_expr(low, &args[0], env, sink)?;
+                    match low.values[v.0 as usize].op {
+                        Op::Const(k) => k,
+                        _ => {
+                            sink.err_span(
+                                low.here(),
+                                "argument must be a constant known at compile time",
+                            );
+                            return None;
+                        }
+                    }
+                }
+            };
+            return match op {
+                Clog2 => {
+                    if val == 0 {
+                        sink.err_span(low.here(), "`@clog2(0)` is undefined; argument must be at least 1");
+                        return None;
+                    }
+                    let res = if val == 1 { 0 } else { bits_for(val - 1) as u128 };
+                    let id = low.emit(Ty::UInt(bits_for(res)), Op::Const(res));
+                    low.mark_unsized_literal(id);
+                    Some(id)
+                }
+                Bits => {
+                    let res = bits_for(val) as u128;
+                    let id = low.emit(Ty::UInt(bits_for(res)), Op::Const(res));
+                    low.mark_unsized_literal(id);
+                    Some(id)
+                }
+                IsPow2 => {
+                    let b = val > 0 && (val & (val - 1)) == 0;
+                    Some(low.emit(Ty::BOOL, Op::Const(b as u128)))
+                }
+                _ => unreachable!(),
+            };
+        }
         _ => {}
     }
 
@@ -5150,8 +6214,34 @@ fn lower_builtin(
         sink.err_span(low.here(), "this operator takes two operands");
         return None;
     }
-    let mut lhs = lower_expr(low, &args[0], env, sink)?;
-    let mut rhs = lower_expr(low, &args[1], env, sink)?;
+    // Cross-infer `.Variant` and `@zeroed()` in comparisons like `state == .Idle`
+    // or `self.len == @zeroed()`.
+    let needs_expected = |e: &PrecResExpr| match e {
+        PrecResExpr::DotVariant(_) => true,
+        PrecResExpr::Call { base, args } => {
+            args.is_empty() && matches!(&**base, PrecResExpr::Builtin(BuiltinOp::Zeroed))
+        }
+        _ => false,
+    };
+    let (mut lhs, mut rhs) = if cmp_of(op).is_some() {
+        let lhs_needs = needs_expected(&args[0]);
+        let rhs_needs = needs_expected(&args[1]);
+        if rhs_needs && !lhs_needs {
+            let l = lower_expr(low, &args[0], env, sink)?;
+            let lt = low.ty_of(l);
+            let r = lower_expr_expecting(low, &args[1], Some(&lt), env, sink)?;
+            (l, r)
+        } else if lhs_needs && !rhs_needs {
+            let r = lower_expr(low, &args[1], env, sink)?;
+            let rt = low.ty_of(r);
+            let l = lower_expr_expecting(low, &args[0], Some(&rt), env, sink)?;
+            (l, r)
+        } else {
+            (lower_expr(low, &args[0], env, sink)?, lower_expr(low, &args[1], env, sink)?)
+        }
+    } else {
+        (lower_expr(low, &args[0], env, sink)?, lower_expr(low, &args[1], env, sink)?)
+    };
 
     // Comparisons widen internally and never report a mismatch.
     if let Some(cmp) = cmp_of(op) {
@@ -5466,11 +6556,18 @@ fn cast_args(
         return None;
     }
     let value = lower_expr(low, &args[0], env, sink)?;
-    let k = match const_eval(&args[1]) {
+    let k = match const_eval_with(&args[1], low.syms) {
         Ok(k) => k,
         Err(e) => {
-            sink.err_span(low.here(), format!("the second argument {}", e.reason()));
-            return None;
+            // Also accept a lowered constant (e.g. local `const` or process param).
+            if let Some(v) = lower_expr(low, &args[1], env, sink)
+                && let Op::Const(c) = low.values[v.0 as usize].op
+            {
+                c
+            } else {
+                sink.err_span(low.here(), format!("the second argument {}", e.reason()));
+                return None;
+            }
         }
     };
     let width_is_sane = k > 0 && k <= 65536;
@@ -5500,29 +6597,205 @@ fn _assert_op_ty_error_is_used(e: &OpTyError) -> String {
     e.message()
 }
 
-/// `Read(addr)` -- an enum value with its payload.
-///
-/// The layout is `{tag, payload}`, the tag in the high bits, matching the way
-/// a struct puts its first field there. A variant whose payload is narrower
-/// than the widest one is padded below it, so every variant is the same width
-/// and the tag always sits in the same place -- which is what lets a `match`
-/// read the tag without knowing which variant it is looking at.
-fn build_enum_value(
+/// `@static_assert(cond)` or `@static_assert(cond, "message")` in statement position.
+fn lower_static_assert(
     low: &mut Lowerer,
+    args: &[PrecResExpr],
+    env: &Env,
+    sink: &mut DiagSink,
+) -> Option<()> {
+    if args.is_empty() || args.len() > 2 {
+        sink.err_span(
+            low.here(),
+            "`@static_assert` takes a condition and an optional message",
+        );
+        return None;
+    }
+    let msg = if args.len() == 2 {
+        match &args[1] {
+            PrecResExpr::Literal(Literal::StrLiteral(s)) => s
+                .pieces
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => {
+                sink.err_span(
+                    low.here(),
+                    "the second argument to `@static_assert` must be a string literal",
+                );
+                return None;
+            }
+        }
+    } else {
+        "static assertion failed".to_string()
+    };
+    let cond = match const_eval_with(&args[0], low.syms) {
+        Ok(k) => k,
+        Err(_) => {
+            let v = lower_expr(low, &args[0], env, sink)?;
+            match low.values[v.0 as usize].op {
+                Op::Const(k) => k,
+                _ => {
+                    sink.err_span(
+                        low.here(),
+                        "`@static_assert` condition must be a constant known at compile time",
+                    );
+                    return None;
+                }
+            }
+        }
+    };
+    if cond == 0 {
+        sink.err_span(low.here(), msg);
+        return None;
+    }
+    Some(())
+}
+
+/// Lowers `if c then a else b` with optional expected type `want` (and
+/// cross-arm type inference for `.Variant` / `@zeroed()` when `want` is None).
+fn lower_select(
+    low: &mut Lowerer,
+    cond_expr: &PrecResExpr,
+    then_expr: &PrecResExpr,
+    else_expr: &PrecResExpr,
+    want: Option<&Ty>,
+    env: &Env,
+    sink: &mut DiagSink,
+) -> Option<ValueId> {
+    let cond = lower_expr(low, cond_expr, env, sink)?;
+    if low.ty_of(cond) != Ty::BOOL {
+        sink.push(
+            Diag::error(
+                low.here(),
+                format!(
+                    "an `if` condition is `u1`, found `{}`",
+                    low.ty_of(cond).display()
+                ),
+            )
+            .with_note("compare it against something, or slice a single bit out"),
+        );
+        return None;
+    }
+    let needs_hint = |e: &PrecResExpr| {
+        matches!(e, PrecResExpr::DotVariant(_))
+            || matches!(
+                e,
+                PrecResExpr::Call { base, .. }
+                    if matches!(&**base, PrecResExpr::DotVariant(_) | PrecResExpr::Builtin(BuiltinOp::Zeroed | BuiltinOp::Cast))
+            )
+    };
+    let (mut then_val, mut else_val) = if want.is_none() && needs_hint(then_expr) && !needs_hint(else_expr) {
+        let depth = low.push_cond(cond, false);
+        let else_result = lower_expr(low, else_expr, env, sink);
+        low.pop_path(depth);
+        let e = else_result?;
+        let et = low.ty_of(e);
+        let depth = low.push_cond(cond, true);
+        let then_result = lower_expr_expecting(low, then_expr, Some(&et), env, sink);
+        low.pop_path(depth);
+        (then_result?, e)
+    } else {
+        let depth = low.push_cond(cond, true);
+        let then_result = lower_expr_expecting(low, then_expr, want, env, sink);
+        low.pop_path(depth);
+        let t = then_result?;
+        let arm_want = want.cloned().or_else(|| Some(low.ty_of(t)));
+        let depth = low.push_cond(cond, false);
+        let else_result = lower_expr_expecting(
+            low,
+            else_expr,
+            if needs_hint(else_expr) { arm_want.as_ref() } else { want },
+            env,
+            sink,
+        );
+        low.pop_path(depth);
+        (t, else_result?)
+    };
+
+    let tt = low.ty_of(then_val);
+    let et = low.ty_of(else_val);
+    if tt != et {
+        if let Some(v) = low.coerce_const(else_val, &tt) {
+            else_val = v;
+        } else if let Some(v) = low.coerce_const(then_val, &et) {
+            then_val = v;
+        } else {
+            sink.push(
+                Diag::error(
+                    low.here(),
+                    format!(
+                        "the two arms of this `if` are `{}` and `{}`",
+                        tt.display(),
+                        et.display()
+                    ),
+                )
+                .with_note(cast_hint(&et, &tt)),
+            );
+            return None;
+        }
+    }
+    let ty = low.ty_of(then_val);
+    Some(low.emit(ty, Op::Mux { cond, then_val, else_val }))
+}
+
+fn build_bare_enum_value_for(
+    low: &mut Lowerer,
+    def: &crate::symbols::EnumDef,
+    span: &AlphanumSpan,
+    discriminant: u128,
+    sink: &mut DiagSink,
+) -> Option<ValueId> {
+    let name = anumspan_to_str(span);
+    if let Some(payload) = def.payload_of(name) {
+        let (enum_name, payload) = (def.name.clone(), payload.display());
+        sink.push(
+            Diag::error(
+                low.span_of(span),
+                format!("`{}` carries a `{}`, so it needs one", name, payload),
+            )
+            .with_note(format!(
+                "write `{}(<{}>)`; a bare `{}` would leave the payload undefined and `{}` gives no way to say it is",
+                name, payload, name, enum_name
+            )),
+        );
+        return None;
+    }
+    let ty = def.ty();
+    let whole = match def.bare_value(discriminant) {
+        Some(w) => w,
+        None => {
+            sink.push(
+                Diag::error(
+                    low.span_of(span),
+                    format!(
+                        "`{}` is {} bits wide, which is wider than a constant can be",
+                        def.name, def.width
+                    ),
+                )
+                .with_note(
+                    "a compile-time constant is held in 128 bits; narrow the widest payload so the tag still fits above it",
+                ),
+            );
+            return None;
+        }
+    };
+    Some(low.emit(ty, Op::Const(whole)))
+}
+
+/// `Read(addr)` / `req_e::Read(addr)` / `.Read(addr)` -- an enum value with its payload.
+fn build_enum_value_for(
+    low: &mut Lowerer,
+    def: &crate::symbols::EnumDef,
     name: &AlphanumSpan,
+    discriminant: u128,
     args: &[PrecResExpr],
     env: &Env,
     sink: &mut DiagSink,
 ) -> Option<ValueId> {
     let variant = anumspan_to_str(name).to_string();
-    let (def, discriminant) = match low.syms.lookup_variant(&variant) {
-        Some(hit) => hit,
-        None => {
-            sink.err_at(name, format!("`{}` is not an enum variant", variant));
-            return None;
-        }
-    };
-    let (enum_ty, enum_name) = (def.ty(), def.name.clone());
+    let enum_ty = def.ty();
     let (tag_width, payload_width) = (def.tag_width, def.payload_width);
     let payload_ty = def.payload_of(&variant).cloned();
 
@@ -5578,38 +6851,30 @@ fn build_enum_value(
         }
     }
 
-    // Tag, payload, and the padding a narrow payload leaves under it.
     let tag = low.emit(Ty::UInt(tag_width), Op::Const(discriminant));
     let mut parts = vec![tag];
     let bits = want.bit_width();
     if bits != payload_width {
         let payload_bits = low.emit(Ty::UInt(bits), Op::Cast { arg: value });
         parts.push(payload_bits);
-        // Zero rather than left undefined: `x` propagates through a comparison
-        // in simulation and reads as a bug somewhere else entirely.
         parts.push(low.emit(Ty::UInt(payload_width - bits), Op::Const(0)));
     } else {
         parts.push(low.emit(Ty::UInt(bits), Op::Cast { arg: value }));
     }
     let packed = low.emit(Ty::UInt(tag_width + payload_width), Op::Concat(parts));
-    let _ = enum_name;
     Some(low.emit(enum_ty, Op::Cast { arg: packed }))
 }
 
 /// `MyStruct(field0, field1, ...)` -- fields in declaration order.
-///
-/// The first field lands in the HIGH bits, matching SystemVerilog packed
-/// structs, so a DDL struct and its SV counterpart have the same layout and
-/// can cross a module boundary as one vector.
-fn build_struct_value(
+fn build_struct_value_named(
     low: &mut Lowerer,
+    struct_name: &str,
     name: &AlphanumSpan,
     args: &[PrecResExpr],
     env: &Env,
     sink: &mut DiagSink,
 ) -> Option<ValueId> {
-    let struct_name = anumspan_to_str(name).to_string();
-    let def = low.syms.structs.get(&struct_name)?.clone();
+    let def = low.syms.structs.get(struct_name)?.clone();
 
     let arity_matches = args.len() == def.fields.len();
     if !arity_matches {
@@ -5627,7 +6892,7 @@ fn build_struct_value(
 
     let mut parts = Vec::new();
     for (arg, (field_name, field_ty)) in args.iter().zip(def.fields.iter()) {
-        let mut value = lower_expr(low, arg, env, sink)?;
+        let mut value = lower_expr_expecting(low, arg, Some(field_ty), env, sink)?;
         let have = low.ty_of(value);
         if have != *field_ty {
             match low.coerce_const(value, field_ty) {

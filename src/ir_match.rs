@@ -526,6 +526,12 @@ pub fn lower_match(
             return None;
         }
         if case_arms.is_empty() {
+            // Every arm agreed on `fallback` (which may differ from the value
+            // `env` held before the `match`, e.g. every arm executing `return`
+            // or assigning the same constant).
+            if let Some(b) = env.get_mut(&name) {
+                b.value = Some(fallback);
+            }
             continue;
         }
 
@@ -561,8 +567,30 @@ pub fn inline_call(
 ) -> Option<ValueId> {
     let name = anumspan_to_str(callee).to_string();
     let sig = signature_of(low, callee, sink)?;
-    let outputs: Vec<_> = sig.outputs().cloned().collect();
 
+    if sig.inouts().next().is_some() {
+        sink.push(
+            Diag::error(
+                low.span_of(callee),
+                format!(
+                    "`{}` takes `inout` parameters and must be called as a statement, not inside an expression",
+                    name
+                ),
+            )
+            .with_note(format!(
+                "bind its result first with `let r = {}(..)` so the `inout` mutation order is unambiguous",
+                name
+            )),
+        );
+        return None;
+    }
+
+    if sig.return_ty.is_some() {
+        let (_callee_env, ret_val) = inline_body(low, callee, args, &sig, env, sink)?;
+        return ret_val;
+    }
+
+    let outputs: Vec<_> = sig.outputs().cloned().collect();
     // An expression is one value. A function with several `out` parameters is
     // called with a tuple binding instead -- see `inline_call_multi`.
     let has_exactly_one_output = outputs.len() == 1;
@@ -577,13 +605,13 @@ pub fn inline_call(
                 ),
             )
             .with_note(
-                "a function used in an expression needs exactly one `out` parameter; bind several with `let (a, b) = f(..)`",
+                "a function used in an expression needs a `->` return type or one `out` parameter; bind several with `let (a, b) = f(..)`",
             ),
         );
         return None;
     }
 
-    let callee_env = inline_body(low, callee, args, &sig, env, sink)?;
+    let (callee_env, _) = inline_body(low, callee, args, &sig, env, sink)?;
     let (out_name, _, _) = &outputs[0];
     match callee_env.get(out_name).and_then(|b| b.value) {
         Some(v) => Some(v),
@@ -597,14 +625,6 @@ pub fn inline_call(
     }
 }
 
-/// `let (a, b, c) = f(x, y)` -- one name per `out` parameter, in declaration
-/// order.
-///
-/// The same inlining as the expression form; only what happens to the results
-/// differs. Statement position rather than expression position because a call
-/// producing several values has nowhere to sit inside a larger expression --
-/// which is also why the two verified helpers this exists for, `k2g_alu` with
-/// five outputs and `k2g_shift` with three, were unreachable until now.
 /// `f(a, b)` as a statement, for a function whose only results are `inout`.
 ///
 /// There is nothing to bind -- the results went back into the arguments -- so
@@ -618,6 +638,19 @@ pub fn inline_call_effect(
 ) -> Option<()> {
     let name = anumspan_to_str(callee).to_string();
     let sig = signature_of(low, callee, sink)?;
+    if sig.return_ty.is_some() {
+        sink.push(
+            Diag::error(
+                low.span_of(callee),
+                format!("`{}` returns a value, so its result needs binding", name),
+            )
+            .with_note(format!(
+                "write `let r = {}(..)`, or `let _ = {}(..)` to discard it explicitly",
+                name, name
+            )),
+        );
+        return None;
+    }
     let has_plain_outputs = sig.outputs().any(|(_, d, _)| *d == crate::symbols::ParamDir::Out);
     if has_plain_outputs {
         sink.push(
@@ -635,12 +668,109 @@ pub fn inline_call_effect(
                 low.span_of(callee),
                 format!("`{}` produces nothing, so calling it does nothing", name),
             )
-            .with_note("give it an `out` parameter to return a value, or an `inout` one to update its argument"),
+            .with_note("give it a `->` return type, an `out` parameter, or an `inout` parameter"),
         );
         return None;
     }
-    let callee_env = inline_body(low, callee, args, &sig, env, sink)?;
+    let (callee_env, _) = inline_body(low, callee, args, &sig, env, sink)?;
     write_back_inouts(low, callee, args, &sig, &callee_env, env, sink)
+}
+
+/// Statement-position call with `inout` parameters returning a single value
+/// (either `-> T` or one `out` param), used for `x = f(inout_arg, ...)`.
+pub fn inline_call_value_with_inouts(
+    low: &mut Lowerer,
+    callee: &AlphanumSpan,
+    args: &[PrecResExpr],
+    env: &mut Env,
+    sink: &mut DiagSink,
+) -> Option<ValueId> {
+    let name = anumspan_to_str(callee).to_string();
+    let sig = signature_of(low, callee, sink)?;
+    let (callee_env, ret_val) = inline_body(low, callee, args, &sig, env, sink)?;
+    let result = if let Some(v) = ret_val {
+        v
+    } else {
+        let bound_outputs: Vec<_> = sig
+            .outputs()
+            .filter(|(_, d, _)| *d == crate::symbols::ParamDir::Out)
+            .cloned()
+            .collect();
+        if bound_outputs.len() != 1 {
+            sink.err_at(
+                callee,
+                format!(
+                    "`{}` produces {} output(s), expected 1",
+                    name,
+                    bound_outputs.len()
+                ),
+            );
+            return None;
+        }
+        let (out_name, _, _) = &bound_outputs[0];
+        match callee_env.get(out_name).and_then(|b| b.value) {
+            Some(v) => v,
+            None => {
+                sink.err_at(
+                    callee,
+                    format!("`{}` never assigns its output `{}`", name, out_name),
+                );
+                return None;
+            }
+        }
+    };
+    write_back_inouts(low, callee, args, &sig, &callee_env, env, sink)?;
+    Some(result)
+}
+
+/// `let [mut] x [: T] = f(inout_arg, ...)` -- single-binding call with `inout`
+/// writeback, supporting `-> T`, one `out` param, `let _` discard, and optional
+/// type annotation.
+#[allow(clippy::too_many_arguments)]
+pub fn inline_call_single_with_inouts(
+    low: &mut Lowerer,
+    callee: &AlphanumSpan,
+    args: &[PrecResExpr],
+    bind_span: &AlphanumSpan,
+    declared: Option<&Ty>,
+    is_mutable: bool,
+    env: &mut Env,
+    sink: &mut DiagSink,
+) -> Option<()> {
+    let mut v = inline_call_value_with_inouts(low, callee, args, env, sink)?;
+    let bound = anumspan_to_str(bind_span).to_string();
+    if let Some(want) = declared {
+        let have = low.ty_of(v);
+        if have != *want {
+            match low.coerce_const_pub(v, want) {
+                Some(c) => v = c,
+                None => {
+                    sink.push(
+                        Diag::error(
+                            low.span_of(bind_span),
+                            format!(
+                                "`{}` is declared `{}` but its initialiser is `{}`",
+                                bound,
+                                want.display(),
+                                have.display()
+                            ),
+                        )
+                        .with_note(crate::ir::cast_hint_pub(&have, want)),
+                    );
+                    return None;
+                }
+            }
+        }
+    }
+    if bound != "_" {
+        let ty = low.ty_of(v);
+        low.name_value_safe(v, bound.clone());
+        env.insert(
+            bound,
+            Binding { value: Some(v), ty, is_output: false, is_mutable },
+        );
+    }
+    Some(())
 }
 
 pub fn inline_call_multi(
@@ -653,6 +783,30 @@ pub fn inline_call_multi(
 ) -> Option<()> {
     let name = anumspan_to_str(callee).to_string();
     let sig = signature_of(low, callee, sink)?;
+
+    if let Some(ret_ty) = &sig.return_ty {
+        if results.len() != 1 {
+            sink.err_at(
+                callee,
+                format!(
+                    "`{}` returns 1 value (`{}`) but {} name(s) were bound",
+                    name,
+                    ret_ty.display(),
+                    results.len()
+                ),
+            );
+            return None;
+        }
+        let (callee_env, ret_val) = inline_body(low, callee, args, &sig, env, sink)?;
+        let v = ret_val?;
+        let bound = anumspan_to_str(&results[0]).to_string();
+        if bound != "_" {
+            low.name_value_safe(v, bound.clone());
+            env.insert(bound, Binding::constant(v, ret_ty.clone()));
+        }
+        return write_back_inouts(low, callee, args, &sig, &callee_env, env, sink);
+    }
+
     let outputs: Vec<_> = sig.outputs().cloned().collect();
 
     if outputs.is_empty() {
@@ -661,7 +815,7 @@ pub fn inline_call_multi(
                 low.span_of(callee),
                 format!("`{}` has no `out` parameters, so it produces nothing to bind", name),
             )
-            .with_note("give it an `out` parameter, or call it for its effect if it had one"),
+            .with_note("give it a `->` return type or an `out` parameter, or call it for its effect if it had one"),
         );
         return None;
     }
@@ -689,7 +843,7 @@ pub fn inline_call_multi(
         return None;
     }
 
-    let callee_env = inline_body(low, callee, args, &sig, env, sink)?;
+    let (callee_env, _) = inline_body(low, callee, args, &sig, env, sink)?;
 
     for (bind_span, (out_name, _, out_ty)) in results.iter().zip(outputs.iter()) {
         let v = match callee_env.get(out_name).and_then(|b| b.value) {
@@ -703,8 +857,10 @@ pub fn inline_call_multi(
             }
         };
         let bound = anumspan_to_str(bind_span).to_string();
-        low.name_value_safe(v, bound.clone());
-        env.insert(bound, Binding::constant(v, out_ty.clone()));
+        if bound != "_" {
+            low.name_value_safe(v, bound.clone());
+            env.insert(bound, Binding::constant(v, out_ty.clone()));
+        }
     }
     write_back_inouts(low, callee, args, &sig, &callee_env, env, sink)
 }
@@ -750,8 +906,21 @@ fn write_back_inouts(
         if *dir != crate::symbols::ParamDir::InOut {
             continue;
         }
+        let produced = match callee_env.get(param_name).and_then(|b| b.value) {
+            Some(v) => v,
+            None => {
+                sink.err_at(callee, format!("`{}` never assigns `{}`", name, param_name));
+                return None;
+            }
+        };
         let target = match args.get(ix) {
             Some(PrecResExpr::Ref(n)) => n.clone(),
+            Some(other @ (PrecResExpr::FieldAccess { .. } | PrecResExpr::SubscriptAccess(_))) => {
+                crate::ir::write_back_lvalue_pub(
+                    low, other, produced, callee, param_name, env, sink,
+                )?;
+                continue;
+            }
             _ => {
                 sink.push(
                     Diag::error(
@@ -771,13 +940,6 @@ fn write_back_inouts(
             }
         };
         let target_name = anumspan_to_str(&target).to_string();
-        let produced = match callee_env.get(param_name).and_then(|b| b.value) {
-            Some(v) => v,
-            None => {
-                sink.err_at(callee, format!("`{}` never assigns `{}`", name, param_name));
-                return None;
-            }
-        };
         let binding = match env.get(&target_name) {
             Some(b) => b.clone(),
             None => {
@@ -810,7 +972,7 @@ fn inline_body(
     sig: &crate::symbols::FuncSig,
     env: &Env,
     sink: &mut DiagSink,
-) -> Option<Env> {
+) -> Option<(Env, Option<ValueId>)> {
     let name = anumspan_to_str(callee).to_string();
     let inputs: Vec<_> = sig.inputs().cloned().collect();
     let outputs: Vec<_> = sig.outputs().cloned().collect();
@@ -853,7 +1015,8 @@ fn inline_body(
     // never the caller's locals.
     let mut callee_env: Env = Env::new();
     for (arg_expr, (param_name, _, param_ty)) in args.iter().zip(inputs.iter()) {
-        let mut value = crate::ir::lower_expr(low, arg_expr, env, sink)?;
+        let mut value =
+            crate::ir::lower_expr_expecting(low, arg_expr, Some(param_ty), env, sink)?;
         let have = low.ty_of(value);
         if have != *param_ty {
             match low.coerce_const_pub(value, param_ty) {
@@ -893,6 +1056,8 @@ fn inline_body(
         );
     }
 
+    let ret_ctx = low.enter_return_ctx(name.clone(), sig.return_ty.clone(), &mut callee_env);
+
     // Recorded here and nowhere else: this is the one place a call is
     // actually taken, and the edge is what tells the export pass that a `fun`
     // another `fun` calls is not a root. An inlined call leaves no `Instance`
@@ -901,7 +1066,25 @@ fn inline_body(
     low.call_stack.push(name.clone());
     let lowered = lower_stmts(low, &body.body, &mut callee_env, sink);
     low.call_stack.pop();
+    low.leave_return_ctx();
     lowered?;
 
-    Some(callee_env)
+    let ret_val = if let Some(ret_var) = &ret_ctx.ret_var {
+        let done = callee_env.get(&ret_ctx.done_var).and_then(|b| b.value);
+        if done != ret_ctx.done_true {
+            sink.push(
+                Diag::error(
+                    low.span_of(callee),
+                    format!("`{}` does not return a value on every path", name),
+                )
+                .with_note("ensure every branch ends with `return <expr>`"),
+            );
+            return None;
+        }
+        callee_env.get(ret_var).and_then(|b| b.value)
+    } else {
+        None
+    };
+
+    Some((callee_env, ret_val))
 }

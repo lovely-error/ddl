@@ -151,6 +151,33 @@ pub enum RawExpr {
     },
     StrLiteral(StrLiteral),
     Span(Box<Span>), // expr .. expr
+    /// `.Variant` (and `.Variant(x)` when wrapped in `Call`) -- type-directed
+    /// enum variant shorthand, mirroring `.Variant` in `match` arms.
+    DotVariant(AlphanumSpan),
+    /// `Enum::Variant` (and `Enum::Variant(x)` when wrapped in `Call`).
+    Path {
+        base: Box<RawExpr>,
+        member: AlphanumSpan,
+    },
+    /// `Name::<Arg1, Arg2>` -- explicit generic arguments in expression position.
+    Turbofish {
+        base: Box<RawExpr>,
+        args: Vec<RawGenericArg>,
+    },
+    /// `@width(T)` -- compile-time bit width of a type expression.
+    WidthOf(Box<RawTypeExpr>),
+}
+
+/// One argument inside `<...>` at a generic instantiation site.
+///
+/// A bare identifier like `N`, `u32`, `addr_t`, or `` `T `` may be either a
+/// type or a compile-time constant; `mono.rs` resolves `Ident` against the
+/// callee's inferred parameter kind.
+#[derive(Debug, Clone)]
+pub enum RawGenericArg {
+    Type(RawTypeExpr),
+    Const(RawExpr),
+    Ident(AlphanumSpan),
 }
 type IndirectRawExpr = Box<RawExpr>;
 
@@ -174,6 +201,7 @@ pub struct StmtBlock {
 #[derive(Debug, Clone)]
 pub enum InnerStmt {
     VarDecl(VarDeclStmt),
+    ConstDecl(RawConstDecl),
     MatchStmt(MatchStmt),
     ExprStmt(RawExpr),
     IfThenElse(ITEStmt),
@@ -309,6 +337,7 @@ impl core::fmt::Debug for StrSpan {
 #[derive(Debug)]
 pub struct RawProcessDecl {
     pub name: AlphanumSpan,
+    pub generic_params: Vec<AlphanumSpan>,
     pub args: RawArgDefTuple,
     pub body: Vec<InnerStmt>,
 }
@@ -321,13 +350,15 @@ pub enum RawSeqInnerStmt {
 #[derive(Debug)]
 pub struct RawSequenceDecl {
     pub name: AlphanumSpan,
+    pub generic_params: Vec<AlphanumSpan>,
     pub args: RawArgDefTuple,
     pub body: Vec<RawSeqInnerStmt>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RawFunctionDecl {
     pub name: AlphanumSpan,
+    pub generic_params: Vec<AlphanumSpan>,
     pub args: RawArgDefTuple,
     pub return_type: Option<RawTypeExpr>,
     pub body: Vec<InnerStmt>,
@@ -359,6 +390,11 @@ pub enum RawTypeExpr {
     /// that is not one of them is a malformed type rather than a type whose
     /// meaning is looked up later.
     MemArray { elem: Box<RawTypeExpr>, len: RawExpr, kind: crate::ty::MemKind },
+    /// `u<expr>` / `i<expr>` -- computed scalar integer width folded at
+    /// compile time.
+    IntWidth { signed: bool, width: Box<RawExpr> },
+    /// `Option<u32>`, `Cam<`K, `V, `N>` -- generic type application.
+    Generic { name: AlphanumSpan, args: Vec<RawGenericArg> },
 }
 #[derive(Debug, Clone, Copy)]
 pub enum ArgTypeQualifier {
@@ -382,7 +418,29 @@ pub struct RawStructField {
 #[derive(Debug, Clone)]
 pub struct RawStructDecl {
     pub name: AlphanumSpan,
-    pub fields: Vec<RawStructField>
+    pub generic_params: Vec<AlphanumSpan>,
+    pub fields: Vec<RawStructField>,
+    pub static_asserts: Vec<RawStaticAssert>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawConstDecl {
+    pub name: AlphanumSpan,
+    pub value: RawExpr,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawTypeAliasDecl {
+    pub name: AlphanumSpan,
+    pub generic_params: Vec<AlphanumSpan>,
+    pub target: RawTypeExpr,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawStaticAssert {
+    pub anchor: AlphanumSpan,
+    pub cond: RawExpr,
+    pub message: Option<StrLiteral>,
 }
 
 #[derive(Debug, Clone)]
@@ -410,10 +468,52 @@ pub enum RawEnumFieldValueKind {
 #[derive(Debug, Clone)]
 pub struct RawEnumDecl {
     pub name: AlphanumSpan,
+    pub generic_params: Vec<AlphanumSpan>,
     /// `enum Name: u2`. Absent means the width is inferred from the largest
     /// discriminant.
     pub tag_type: Option<RawTypeExpr>,
     pub fields: Vec<RawEnumField>
+}
+
+#[derive(Debug, Clone)]
+pub enum SelfReceiver {
+    Value(AlphanumSpan),
+    Inout(AlphanumSpan),
+}
+
+#[derive(Debug, Clone)]
+pub struct RawStateField {
+    pub name: AlphanumSpan,
+    pub field_type: RawTypeExpr,
+    pub init: Option<RawExpr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawStateDecl {
+    pub name: AlphanumSpan,
+    pub generic_params: Vec<AlphanumSpan>,
+    pub fields: Vec<RawStateField>,
+    pub static_asserts: Vec<RawStaticAssert>,
+}
+
+#[derive(Debug, Clone)]
+pub enum RawImplItem {
+    Const(RawConstDecl),
+    Fun {
+        receiver: Option<SelfReceiver>,
+        decl: RawFunctionDecl,
+    },
+    Proc {
+        receiver: Option<SelfReceiver>,
+        decl: RawFunctionDecl,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct RawImplDecl {
+    pub keyword: AlphanumSpan,
+    pub target: RawTypeExpr,
+    pub items: Vec<RawImplItem>,
 }
 
 #[derive(Debug)]
@@ -422,9 +522,14 @@ pub enum TopLevelDecl {
     FunctionStmt(RawFunctionDecl),
     SequenceDecl(RawSequenceDecl),
     StructDecl(RawStructDecl),
+    StateDecl(RawStateDecl),
     EnumDecl(RawEnumDecl),
     GraphDecl(RawGraphDecl),
     ExternDecl(RawExternDecl),
+    ConstDecl(RawConstDecl),
+    TypeAliasDecl(RawTypeAliasDecl),
+    StaticAssert(RawStaticAssert),
+    ImplDecl(RawImplDecl),
 }
 
 /// `graph Name (ports)` -- structural composition and nothing else.
@@ -448,6 +553,7 @@ pub struct RawExternDecl {
 #[derive(Debug)]
 pub struct RawGraphDecl {
     pub name: AlphanumSpan,
+    pub generic_params: Vec<AlphanumSpan>,
     pub args: RawArgDefTuple,
     pub body: Vec<RawGraphStmt>,
 }
@@ -484,6 +590,8 @@ pub struct RawGraphPipe {
 pub struct RawGraphInstance {
     /// The `process` or `sequence` being instantiated.
     pub module: AlphanumSpan,
+    /// Generic arguments, e.g. `FifoServer<u32, 256>(src, dst)`.
+    pub generic_args: Vec<RawGenericArg>,
     /// One name per pipe parameter, in declaration order. Each names either a
     /// port of the enclosing graph or a pipe declared in it.
     pub args: Vec<AlphanumSpan>,
@@ -649,6 +757,39 @@ fn try_parse_alphanum(
 ) -> Result<(AlphanumSpan, *const u8), ()> {
     let mut len = 0;
     let mut ptr = char_ptr;
+    // Backtick-prefixed generic parameter identifier (`` `T ``, `` `N ``).
+    if ptr != char_end_ptr && deref(ptr) == b'`' {
+        let next = unsafe { ptr.add(1) };
+        if next == char_end_ptr {
+            return Err(());
+        }
+        let ch = deref(next);
+        let starts_ident = (Letters::a..=Letters::z).contains(&ch)
+            || (Letters::A..=Letters::Z).contains(&ch)
+            || ch == Letters::Underscore;
+        if !starts_ident {
+            return Err(());
+        }
+        len = 1;
+        ptr = next;
+        loop {
+            if ptr == char_end_ptr {
+                break;
+            }
+            let ch = deref(ptr);
+            let valid = (Letters::a..=Letters::z).contains(&ch)
+                || (Letters::A..=Letters::Z).contains(&ch)
+                || (Letters::ZERO..=Letters::NINE).contains(&ch)
+                || ch == Letters::Underscore;
+            if !valid {
+                break;
+            }
+            len += 1;
+            ptr = unsafe { ptr.add(1) };
+        }
+        let ns = unsafe { AlphanumSpan::from_raw(char_ptr, len) };
+        return Ok((ns, ptr));
+    }
     loop {
         if ptr == char_end_ptr {
             break;
@@ -1040,22 +1181,234 @@ unsafe fn try_parse_type_expr(
     }
     let (_, new_ptr) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = new_ptr;
+
+    // `u<expr>` / `i<expr>` -- computed scalar integer width.
+    let (is_u_width, u_tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "u<");
+    let (is_i_width, i_tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "i<");
+    if is_u_width || is_i_width {
+        let signed = is_i_width;
+        char_ptr = if signed { i_tail } else { u_tail };
+        let (_, new_ptr) = skip_whitespaces(char_ptr, char_end_ptr);
+        char_ptr = new_ptr;
+        let (width_expr, new_ptr) = try_parse_expr_before_gt(char_ptr, char_end_ptr, 0)?;
+        char_ptr = new_ptr;
+        let (_, new_ptr) = skip_whitespaces(char_ptr, char_end_ptr);
+        char_ptr = new_ptr;
+        let (closed, new_ptr) = strip_prefix_on_match(char_ptr, char_end_ptr, ">");
+        if !closed {
+            return Err(());
+        }
+        return Ok((
+            RawTypeExpr::IntWidth { signed, width: Box::new(width_expr) },
+            new_ptr,
+        ));
+    }
+
     let (name_span, new_ptr) = try_parse_alphanum(char_ptr, char_end_ptr)?;
     char_ptr = new_ptr;
+    // Generic type application: `Option<u32>`, `Cam<`K, `V, `N>`.
+    let (_, after_ws) = skip_whitespaces(char_ptr, char_end_ptr);
+    if let Ok((args, after_args)) = try_parse_generic_args(after_ws, char_end_ptr) {
+        return Ok((RawTypeExpr::Generic { name: name_span, args }, after_args));
+    }
     let ty_expr = RawTypeExpr::Ident(name_span);
     Ok((ty_expr, char_ptr))
 }
 
+/// Optional `<`P1, `P2, ...>` generic parameter list on a declaration header.
+unsafe fn try_parse_opt_generic_params(
+    char_ptr: *const u8,
+    char_end_ptr: *const u8,
+) -> Result<(Vec<AlphanumSpan>, *const u8), ()> {
+    let (_, after_ws) = skip_whitespaces(char_ptr, char_end_ptr);
+    let (is_open, mut ptr) = strip_prefix_on_match(after_ws, char_end_ptr, "<");
+    if !is_open {
+        return Ok((Vec::new(), char_ptr));
+    }
+    let mut params = Vec::new();
+    loop {
+        let (_, next) = skip_whitespaces(ptr, char_end_ptr);
+        ptr = next;
+        let (param, next) = try_parse_alphanum(ptr, char_end_ptr)?;
+        if !param.as_str().starts_with('`') {
+            diagnose(
+                param.byte_ptr,
+                format!(
+                    "generic parameter `{}` must start with a backtick, e.g. `` `{} ``",
+                    param.as_str(),
+                    param.as_str()
+                ),
+                Some("DDL marks generic parameters with a leading backtick (`T, `N)".to_string()),
+            );
+            return Err(());
+        }
+        params.push(param);
+        ptr = next;
+        let (_, next) = skip_whitespaces(ptr, char_end_ptr);
+        ptr = next;
+        let (is_comma, next) = strip_prefix_on_match(ptr, char_end_ptr, ",");
+        if is_comma {
+            ptr = next;
+            continue;
+        }
+        let (is_close, next) = strip_prefix_on_match(ptr, char_end_ptr, ">");
+        if is_close {
+            return Ok((params, next));
+        }
+        return Err(());
+    }
+}
+
+/// `<arg1, arg2, ...>` generic argument list at a use site.
+unsafe fn try_parse_generic_args(
+    char_ptr: *const u8,
+    char_end_ptr: *const u8,
+) -> Result<(Vec<RawGenericArg>, *const u8), ()> {
+    let _nesting = match enter_nesting() {
+        Some(g) => g,
+        None => return Err(()),
+    };
+    let (is_open, mut ptr) = strip_prefix_on_match(char_ptr, char_end_ptr, "<");
+    if !is_open {
+        return Err(());
+    }
+    let mut args = Vec::new();
+    loop {
+        let (_, next) = skip_whitespaces(ptr, char_end_ptr);
+        ptr = next;
+        let (arg, next) = try_parse_generic_arg(ptr, char_end_ptr)?;
+        args.push(arg);
+        ptr = next;
+        let (_, next) = skip_whitespaces(ptr, char_end_ptr);
+        ptr = next;
+        let (is_comma, next) = strip_prefix_on_match(ptr, char_end_ptr, ",");
+        if is_comma {
+            ptr = next;
+            continue;
+        }
+        let (is_close, next) = strip_prefix_on_match(ptr, char_end_ptr, ">");
+        if is_close {
+            return Ok((args, next));
+        }
+        return Err(());
+    }
+}
+
+unsafe fn try_parse_generic_arg(
+    char_ptr: *const u8,
+    char_end_ptr: *const u8,
+) -> Result<(RawGenericArg, *const u8), ()> {
+    // 1. Unambiguous compound type prefixes: `#[impl(..)]`, `[T; n]`, `u<..>`, `i<..>`.
+    if strip_prefix_on_match(char_ptr, char_end_ptr, "#[").0
+        || strip_prefix_on_match(char_ptr, char_end_ptr, "[").0
+        || strip_prefix_on_match(char_ptr, char_end_ptr, "u<").0
+        || strip_prefix_on_match(char_ptr, char_end_ptr, "i<").0
+    {
+        let (ty, tail) = try_parse_type_expr(char_ptr, char_end_ptr)?;
+        return Ok((RawGenericArg::Type(ty), tail));
+    }
+    // 2. Nested generic type application `Name<...>`, committed only when
+    // followed by `,` or `>`.
+    if let Ok((name, after_name)) = try_parse_alphanum(char_ptr, char_end_ptr) {
+        let (_, after_ws) = skip_whitespaces(after_name, char_end_ptr);
+        if let Ok((nested_args, after_nested)) = try_parse_generic_args(after_ws, char_end_ptr) {
+            let (_, after_tail_ws) = skip_whitespaces(after_nested, char_end_ptr);
+            if strip_prefix_on_match(after_tail_ws, char_end_ptr, ",").0
+                || strip_prefix_on_match(after_tail_ws, char_end_ptr, ">").0
+            {
+                return Ok((
+                    RawGenericArg::Type(RawTypeExpr::Generic { name, args: nested_args }),
+                    after_nested,
+                ));
+            }
+        }
+    }
+    // 3. Expression stopping at `>`. If it's a lone non-numeric, non-builtin
+    // identifier (e.g. `u32`, `addr_t`, `N`, `` `T ``), preserve as `Ident` so
+    // `mono.rs` interprets it according to the target parameter's kind.
+    let (expr, tail) = try_parse_expr_before_gt(char_ptr, char_end_ptr, 0)?;
+    if let RawExpr::InfixExpr { pieces } = &expr
+        && let [InfixExprComponent::Subexpr(RawExpr::AnumSpan(span))] = &pieces[..]
+        && !span.as_str().starts_with('@')
+        && !span.as_str().bytes().all(|b| b.is_ascii_digit())
+    {
+        return Ok((RawGenericArg::Ident(span.clone()), tail));
+    }
+    Ok((RawGenericArg::Const(expr), tail))
+}
+
 unsafe fn parse_arg_tuple(
-    mut char_ptr: *const u8,
+    char_ptr: *const u8,
     char_end_ptr: *const u8,
 ) -> Result<(RawArgDefTuple, *const u8), ()> {
+    let (_, tuple, tail) = parse_arg_tuple_inner(char_ptr, char_end_ptr, false)?;
+    Ok((tuple, tail))
+}
+
+unsafe fn parse_method_arg_tuple(
+    char_ptr: *const u8,
+    char_end_ptr: *const u8,
+) -> Result<(Option<SelfReceiver>, RawArgDefTuple, *const u8), ()> {
+    parse_arg_tuple_inner(char_ptr, char_end_ptr, true)
+}
+
+unsafe fn parse_arg_tuple_inner(
+    mut char_ptr: *const u8,
+    char_end_ptr: *const u8,
+    allow_self: bool,
+) -> Result<(Option<SelfReceiver>, RawArgDefTuple, *const u8), ()> {
     let (matched, new_ptr) = strip_prefix_on_match(char_ptr, char_end_ptr, "(");
     if !matched {
         return Err(());
     }
     char_ptr = new_ptr;
     let mut entries = Vec::new();
+    let mut receiver = None;
+    let (_, after_open) = skip_trivia(char_ptr, char_end_ptr);
+    let (is_empty_tuple, after_close) = strip_prefix_on_match(after_open, char_end_ptr, ")");
+    if is_empty_tuple {
+        return Ok((None, RawArgDefTuple { entries }, after_close));
+    }
+    if allow_self {
+        let mut probe = after_open;
+        let (is_inout, after_inout) = strip_prefix_on_match(probe, char_end_ptr, "inout");
+        let is_inout = is_inout && any_delimiter_present(after_inout, char_end_ptr);
+        if is_inout {
+            let (_, after_ws) = skip_whitespaces(after_inout, char_end_ptr);
+            probe = after_ws;
+        }
+        let self_start = probe;
+        let (is_self, after_self) = strip_prefix_on_match(probe, char_end_ptr, "self");
+        let self_delim = after_self == char_end_ptr
+            || !(deref(after_self).is_ascii_alphanumeric() || deref(after_self) == b'_');
+        if is_self && self_delim {
+            let (_, after_ws) = skip_trivia(after_self, char_end_ptr);
+            // Only treat as receiver when NOT followed by `:` (a typed param).
+            if !strip_prefix_on_match(after_ws, char_end_ptr, ":").0 {
+                let self_span = AlphanumSpan::from_raw(self_start, 4);
+                receiver = Some(if is_inout {
+                    SelfReceiver::Inout(self_span)
+                } else {
+                    SelfReceiver::Value(self_span)
+                });
+                let (is_rparen, after_rparen) = strip_prefix_on_match(after_ws, char_end_ptr, ")");
+                if is_rparen {
+                    return Ok((receiver, RawArgDefTuple { entries }, after_rparen));
+                }
+                let (is_comma, after_comma) = strip_prefix_on_match(after_ws, char_end_ptr, ",");
+                if !is_comma {
+                    return Err(());
+                }
+                char_ptr = after_comma;
+                let (_, after_comma_trivia) = skip_trivia(char_ptr, char_end_ptr);
+                let (is_rparen2, after_rparen2) =
+                    strip_prefix_on_match(after_comma_trivia, char_end_ptr, ")");
+                if is_rparen2 {
+                    return Ok((receiver, RawArgDefTuple { entries }, after_rparen2));
+                }
+            }
+        }
+    }
     loop {
         let (_, new_ptr) = skip_trivia(char_ptr, char_end_ptr);
         char_ptr = new_ptr;
@@ -1110,7 +1463,7 @@ unsafe fn parse_arg_tuple(
         return Err(());
     }
     let args = RawArgDefTuple { entries };
-    Ok((args, char_ptr))
+    Ok((receiver, args, char_ptr))
 }
 
 unsafe fn try_parse_inner_stmt(
@@ -1123,6 +1476,14 @@ unsafe fn try_parse_inner_stmt(
     let maybe_var = try_parse_var_decl_stmt(char_ptr, char_end_ptr, scope_depth);
     match maybe_var {
         Ok((var_decl, tail_ptr)) => return Ok((InnerStmt::VarDecl(var_decl), tail_ptr)),
+        Err(is_deep_match) => {
+            if is_deep_match {
+                return Err(());
+            }
+        }
+    }
+    match try_parse_const_decl(char_ptr, char_end_ptr, scope_depth) {
+        Ok((cdecl, tail_ptr)) => return Ok((InnerStmt::ConstDecl(cdecl), tail_ptr)),
         Err(is_deep_match) => {
             if is_deep_match {
                 return Err(());
@@ -1192,14 +1553,139 @@ unsafe fn try_parse_return_stmt(
     }
     char_ptr = tail;
     if !any_delimiter_present(char_ptr, char_end_ptr) {
-        return Err(true)
+        return Err(false);
+    }
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    if char_ptr == char_end_ptr
+        || strip_line_break(char_ptr, char_end_ptr).0
+        || strip_prefix_on_match(char_ptr, char_end_ptr, "--").0
+    {
+        return Ok((None, char_ptr));
+    }
+    match try_parse_expr(char_ptr, char_end_ptr, scope_depth) {
+        Ok((ret_expr, tail)) => Ok((Some(ret_expr), tail)),
+        Err(_) => Err(true),
+    }
+}
+
+unsafe fn try_parse_const_decl(
+    mut char_ptr: *const u8,
+    char_end_ptr: *const u8,
+    scope_depth: u32,
+) -> Result<(RawConstDecl, *const u8), bool> {
+    let (is_const, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "const");
+    if !is_const {
+        return Err(false);
+    }
+    if !any_delimiter_present(tail, char_end_ptr) {
+        return Err(false);
+    }
+    char_ptr = tail;
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    let (name, tail) = match try_parse_alphanum(char_ptr, char_end_ptr) {
+        Ok(v) => v,
+        Err(()) => return Err(true),
+    };
+    char_ptr = tail;
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    let (is_eq, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "=");
+    if !is_eq {
+        return Err(true);
+    }
+    char_ptr = tail;
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    let (value, tail) = match try_parse_expr(char_ptr, char_end_ptr, scope_depth) {
+        Ok(v) => v,
+        Err(()) => return Err(true),
+    };
+    Ok((RawConstDecl { name, value }, tail))
+}
+
+unsafe fn try_parse_type_alias_decl(
+    mut char_ptr: *const u8,
+    char_end_ptr: *const u8,
+) -> Result<(RawTypeAliasDecl, *const u8), bool> {
+    let (is_type, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "type");
+    if !is_type {
+        return Err(false);
+    }
+    if !any_delimiter_present(tail, char_end_ptr) {
+        return Err(false);
+    }
+    char_ptr = tail;
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    let (name, tail) = match try_parse_alphanum(char_ptr, char_end_ptr) {
+        Ok(v) => v,
+        Err(()) => return Err(true),
+    };
+    char_ptr = tail;
+    let (generic_params, tail) = match try_parse_opt_generic_params(char_ptr, char_end_ptr) {
+        Ok(v) => v,
+        Err(()) => return Err(true),
+    };
+    char_ptr = tail;
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    let (is_eq, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "=");
+    if !is_eq {
+        return Err(true);
+    }
+    char_ptr = tail;
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    let (target, tail) = match try_parse_type_expr(char_ptr, char_end_ptr) {
+        Ok(v) => v,
+        Err(()) => return Err(true),
+    };
+    Ok((RawTypeAliasDecl { name, generic_params, target }, tail))
+}
+
+unsafe fn try_parse_static_assert(
+    mut char_ptr: *const u8,
+    char_end_ptr: *const u8,
+    scope_depth: u32,
+) -> Result<(RawStaticAssert, *const u8), ()> {
+    let start = char_ptr;
+    let (matched, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "@static_assert");
+    if !matched {
+        return Err(());
+    }
+    let anchor = AlphanumSpan::from_raw(start, "@static_assert".len() as u32);
+    char_ptr = tail;
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    let (open, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "(");
+    if !open {
+        return Err(());
+    }
+    char_ptr = tail;
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    let (cond, tail) = try_parse_expr(char_ptr, char_end_ptr, scope_depth)?;
+    char_ptr = tail;
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    let (has_comma, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, ",");
+    let message = if has_comma {
+        char_ptr = skip_expr_continuation(tail, char_end_ptr, scope_depth);
+        let (span, tail) = try_parse_line_string(char_ptr, char_end_ptr).map_err(|_| ())?;
+        char_ptr = tail;
+        Some(StrLiteral { pieces: vec![span] })
+    } else {
+        None
     };
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
-    match try_parse_expr(char_ptr, char_end_ptr, scope_depth) {
-        Ok((ret_expr, tail)) => Ok((Some(ret_expr), tail)),
-        Err(_) => Ok((None, char_ptr)),
+    let (closed, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, ")");
+    if !closed {
+        return Err(());
     }
+    Ok((RawStaticAssert { anchor, cond, message }, tail))
 }
 
 unsafe fn try_parse_for_loop(
@@ -1332,7 +1818,7 @@ unsafe fn try_parse_ite_stmt(
     };
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
-    let (true_case, tail) = match try_parse_expr(char_ptr, char_end_ptr, depth) {
+    let (true_case, tail) = match try_parse_branch_body(char_ptr, char_end_ptr, depth) {
         Ok(val) => val,
         Err(_) => return Err(true),
     };
@@ -1363,9 +1849,20 @@ unsafe fn try_parse_ite_stmt(
         };
         let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
         char_ptr = tail;
-        let (on_false_expr, tail) = match try_parse_expr(char_ptr, char_end_ptr, depth) {
-            Ok(val) => val,
-            Err(_) => return Err(true),
+        // Support `else if ... then ...` chains (both with and without a
+        // trailing `else`) directly as a nested statement block.
+        let (on_false_expr, tail) = match try_parse_ite_stmt(char_ptr, char_end_ptr, depth) {
+            Ok((nested, tail)) => (
+                RawExpr::StmtBlock(StmtBlock {
+                    components: vec![InnerStmt::IfThenElse(nested)],
+                }),
+                tail,
+            ),
+            Err(true) => return Err(true),
+            Err(false) => match try_parse_branch_body(char_ptr, char_end_ptr, depth) {
+                Ok(val) => val,
+                Err(_) => return Err(true),
+            },
         };
         char_ptr = tail;
         false_case = Some(on_false_expr);
@@ -1477,6 +1974,33 @@ fn dangling_scrutinee(at: *const u8) {
     );
 }
 
+/// Parses the RHS of a `match` arm or `if`/`else` branch: allows inline
+/// single-statement `return [expr]` or `break` in addition to any expression
+/// or indented block.
+unsafe fn try_parse_branch_body(
+    char_ptr: *const u8,
+    char_end_ptr: *const u8,
+    depth: u32,
+) -> Result<(RawExpr, *const u8), ()> {
+    if let Ok((ret, tail)) = try_parse_return_stmt(char_ptr, char_end_ptr, depth) {
+        return Ok((
+            RawExpr::StmtBlock(StmtBlock {
+                components: vec![InnerStmt::ReturnStmt(ret)],
+            }),
+            tail,
+        ));
+    }
+    if let Ok(tail) = try_parse_break_stmt(char_ptr, char_end_ptr) {
+        return Ok((
+            RawExpr::StmtBlock(StmtBlock {
+                components: vec![InnerStmt::Break],
+            }),
+            tail,
+        ));
+    }
+    try_parse_expr(char_ptr, char_end_ptr, depth)
+}
+
 unsafe fn try_parse_match_arm(
     mut char_ptr: *const u8,
     char_end_ptr: *const u8,
@@ -1505,7 +2029,7 @@ unsafe fn try_parse_match_arm(
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
-    let (rhs, tail) = try_parse_expr(char_ptr, char_end_ptr, arm_depth)?;
+    let (rhs, tail) = try_parse_branch_body(char_ptr, char_end_ptr, arm_depth)?;
     char_ptr = tail;
 
     let rs = MatchArm {
@@ -2139,6 +2663,38 @@ unsafe fn try_parse_expr_1(
         }
     }
 
+    // `@width(<TypeExpr>)` -- its argument is a type expression rather than a
+    // value expression, so it is parsed directly here.
+    let (is_width_of, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "@width");
+    if is_width_of {
+        let (_, after_ws) = skip_whitespaces(tail, char_end_ptr);
+        let (has_open, after_open) = strip_prefix_on_match(after_ws, char_end_ptr, "(");
+        if has_open {
+            let (_, ty_start) = skip_whitespaces(after_open, char_end_ptr);
+            let (ty, after_ty) = try_parse_type_expr(ty_start, char_end_ptr)?;
+            let (_, after_ty_ws) = skip_whitespaces(after_ty, char_end_ptr);
+            let (has_close, after_close) = strip_prefix_on_match(after_ty_ws, char_end_ptr, ")");
+            if !has_close {
+                return Err(());
+            }
+            return Ok((RawExpr::WidthOf(Box::new(ty)), after_close));
+        }
+    }
+
+    // `.Variant` -- type-directed enum variant shorthand (`.None`, `.Some(x)`).
+    let (is_dot, after_dot) = strip_prefix_on_match(char_ptr, char_end_ptr, ".");
+    let (is_dotdot, _) = strip_prefix_on_match(after_dot, char_end_ptr, ".");
+    if is_dot && !is_dotdot && after_dot != char_end_ptr {
+        let ch = deref(after_dot);
+        let starts_ident = (Letters::a..=Letters::z).contains(&ch)
+            || (Letters::A..=Letters::Z).contains(&ch)
+            || ch == Letters::Underscore;
+        if starts_ident {
+            let (ident, tail) = try_parse_alphanum(after_dot, char_end_ptr)?;
+            return Ok((RawExpr::DotVariant(ident), tail));
+        }
+    }
+
     // numeric literal? Probed before identifiers because try_parse_alphanum
     // accepts leading digits, which is how int literals used to be recognised.
     if let Ok((num, tail)) = try_parse_number(char_ptr, char_end_ptr) {
@@ -2166,6 +2722,29 @@ unsafe fn try_parse_expr_2(
     'inner: loop {
         let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
         char_ptr = tail;
+
+        // qualified path (`Enum::Variant`) or turbofish (`Name::<u32, 8>`)?
+        let (is_path_sep, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "::");
+        if is_path_sep {
+            char_ptr = tail;
+            let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+            char_ptr = tail;
+            if let Ok((args, tail)) = try_parse_generic_args(char_ptr, char_end_ptr) {
+                char_ptr = tail;
+                expr = RawExpr::Turbofish {
+                    base: Box::new(expr),
+                    args,
+                };
+                continue 'inner;
+            }
+            let (member, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+            char_ptr = tail;
+            expr = RawExpr::Path {
+                base: Box::new(expr),
+                member,
+            };
+            continue 'inner;
+        }
 
         // function call?
         let (is_arg_tuple_begin, _) = strip_prefix_on_match(char_ptr, char_end_ptr, "(");
@@ -2232,10 +2811,27 @@ unsafe fn try_parse_expr_2(
     Ok((expr, char_ptr))
 }
 
+unsafe fn try_parse_expr_before_gt(
+    char_ptr: *const u8,
+    char_end_ptr: *const u8,
+    parent_depth: u32,
+) -> Result<(RawExpr, *const u8), ()> {
+    try_parse_expr_opts(char_ptr, char_end_ptr, parent_depth, true)
+}
+
 unsafe fn try_parse_expr(
+    char_ptr: *const u8,
+    char_end_ptr: *const u8,
+    parent_depth: u32,
+) -> Result<(RawExpr, *const u8), ()> {
+    try_parse_expr_opts(char_ptr, char_end_ptr, parent_depth, false)
+}
+
+unsafe fn try_parse_expr_opts(
     mut char_ptr: *const u8,
     char_end_ptr: *const u8,
     parent_depth: u32,
+    stop_at_gt: bool,
 ) -> Result<(RawExpr, *const u8), ()> {
     let _nesting = match enter_nesting() {
         Some(g) => g,
@@ -2287,7 +2883,9 @@ unsafe fn try_parse_expr(
         // must be probed after it, or the longer one can never match: `<`
         // before `<=` would make `a <= b` parse as `a < (= b)`.
         infix_op_match_rule!("<<=", BasicInfixOp::Assign(AssignStmtKind::ShlAssign));
-        infix_op_match_rule!(">>=", BasicInfixOp::Assign(AssignStmtKind::ShrAssign));
+        if !stop_at_gt {
+            infix_op_match_rule!(">>=", BasicInfixOp::Assign(AssignStmtKind::ShrAssign));
+        }
         infix_op_match_rule!("+=", BasicInfixOp::Assign(AssignStmtKind::AddAssign));
         infix_op_match_rule!("-=", BasicInfixOp::Assign(AssignStmtKind::SubAssign));
         infix_op_match_rule!("*=", BasicInfixOp::Assign(AssignStmtKind::MulAssign));
@@ -2300,11 +2898,15 @@ unsafe fn try_parse_expr(
         infix_op_match_rule!("==", BasicInfixOp::EqEq);
         infix_op_match_rule!("!=", BasicInfixOp::NotEq);
         infix_op_match_rule!("<=", BasicInfixOp::LtEq);
-        infix_op_match_rule!(">=", BasicInfixOp::GtEq);
+        if !stop_at_gt {
+            infix_op_match_rule!(">=", BasicInfixOp::GtEq);
+        }
         infix_op_match_rule!("&&", BasicInfixOp::AmpAmp);
         infix_op_match_rule!("||", BasicInfixOp::VBarVBar);
         infix_op_match_rule!("<<", BasicInfixOp::DoubleBraketLeft);
-        infix_op_match_rule!(">>", BasicInfixOp::DoubleBraketRight);
+        if !stop_at_gt {
+            infix_op_match_rule!(">>", BasicInfixOp::DoubleBraketRight);
+        }
         infix_op_match_rule!("**", BasicInfixOp::StarStar);
         infix_op_match_rule!("..", BasicInfixOp::DotDot);
         infix_op_match_rule!("+", BasicInfixOp::Plus);
@@ -2316,7 +2918,9 @@ unsafe fn try_parse_expr(
         infix_op_match_rule!("|", BasicInfixOp::VBar);
         infix_op_match_rule!("^", BasicInfixOp::Caret);
         infix_op_match_rule!("<", BasicInfixOp::Lt);
-        infix_op_match_rule!(">", BasicInfixOp::Gt);
+        if !stop_at_gt {
+            infix_op_match_rule!(">", BasicInfixOp::Gt);
+        }
         infix_op_match_rule!("=", BasicInfixOp::Assign(AssignStmtKind::PlainAssign));
 
         // no match then
@@ -2364,6 +2968,8 @@ pub unsafe fn try_parse_enum_decl(
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
     let (enum_name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+    char_ptr = tail;
+    let (generic_params, tail) = try_parse_opt_generic_params(char_ptr, char_end_ptr)?;
     char_ptr = tail;
     
     // Optional explicit tag width: `enum arith_e: u2`. A newline stops the
@@ -2414,6 +3020,7 @@ pub unsafe fn try_parse_enum_decl(
     }
     let rs = RawEnumDecl {
         name: enum_name,
+        generic_params,
         tag_type,
         fields,
     };
@@ -2511,6 +3118,8 @@ pub unsafe fn try_parse_struct_decl(
     char_ptr = tail;
     let (struct_name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
     char_ptr = tail;
+    let (generic_params, tail) = try_parse_opt_generic_params(char_ptr, char_end_ptr)?;
+    char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
 
@@ -2522,6 +3131,7 @@ pub unsafe fn try_parse_struct_decl(
     } 
 
     let mut fields = Vec::new();
+    let mut static_asserts = Vec::new();
     loop {
         let (field_depth, tail) = skip_trivia(char_ptr, char_end_ptr);
         let same_depth = field_depth == body_ancore_depth;
@@ -2530,6 +3140,15 @@ pub unsafe fn try_parse_struct_decl(
             break;
         }
         char_ptr = tail;
+        if let Ok((sa, tail)) = try_parse_static_assert(char_ptr, char_end_ptr, body_ancore_depth) {
+            if !line_is_finished(tail, char_end_ptr) {
+                note_body_fail(fail, tail, "struct");
+                return Err(());
+            }
+            char_ptr = tail;
+            static_asserts.push(sa);
+            continue;
+        }
         let (f, tail) = match try_parse_struct_field(char_ptr, char_end_ptr) {
             Ok(v) => v,
             Err(()) => {
@@ -2546,9 +3165,111 @@ pub unsafe fn try_parse_struct_decl(
     }
     let rs = RawStructDecl {
         name: struct_name,
+        generic_params,
         fields,
+        static_asserts,
     };
     Ok((rs, char_ptr))
+}
+
+unsafe fn try_parse_state_field(
+    mut char_ptr: *const u8,
+    char_end_ptr: *const u8,
+    depth: u32,
+) -> Result<(RawStateField, *const u8), ()> {
+    let (name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+    char_ptr = tail;
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    let (is_colon, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, ":");
+    if !is_colon {
+        return Err(());
+    }
+    char_ptr = tail;
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    let (field_type, tail) = try_parse_type_expr(char_ptr, char_end_ptr)?;
+    char_ptr = tail;
+    let (_, after_ws) = skip_whitespaces(char_ptr, char_end_ptr);
+    let (has_eq, after_eq) = strip_prefix_on_match(after_ws, char_end_ptr, "=");
+    let mut init = None;
+    if has_eq {
+        let (_, tail) = skip_whitespaces(after_eq, char_end_ptr);
+        let (expr, tail) = try_parse_expr(tail, char_end_ptr, depth)?;
+        init = Some(expr);
+        char_ptr = tail;
+    }
+    Ok((RawStateField { name, field_type, init }, char_ptr))
+}
+
+/// # Safety
+///
+/// `char_ptr` and `char_end_ptr` must bracket one live source buffer.
+pub unsafe fn try_parse_state_decl(
+    mut char_ptr: *const u8,
+    char_end_ptr: *const u8,
+    anchor_depth: u32,
+    fail: &mut Option<BodyFail>,
+) -> Result<(RawStateDecl, *const u8), ()> {
+    let (matched, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "state ");
+    if !matched {
+        return Err(());
+    }
+    char_ptr = tail;
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    let (state_name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+    char_ptr = tail;
+    let (generic_params, tail) = try_parse_opt_generic_params(char_ptr, char_end_ptr)?;
+    char_ptr = tail;
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+
+    let (body_depth, _) = skip_trivia(char_ptr, char_end_ptr);
+    if anchor_depth >= body_depth {
+        return Err(());
+    }
+
+    let mut fields = Vec::new();
+    let mut static_asserts = Vec::new();
+    loop {
+        let (field_depth, tail) = skip_trivia(char_ptr, char_end_ptr);
+        if field_depth != body_depth {
+            break;
+        }
+        char_ptr = tail;
+        if let Ok((sa, tail)) = try_parse_static_assert(char_ptr, char_end_ptr, body_depth) {
+            if !line_is_finished(tail, char_end_ptr) {
+                note_body_fail(fail, tail, "state");
+                return Err(());
+            }
+            char_ptr = tail;
+            static_asserts.push(sa);
+            continue;
+        }
+        let (f, tail) = match try_parse_state_field(char_ptr, char_end_ptr, body_depth) {
+            Ok(v) => v,
+            Err(()) => {
+                note_body_fail(fail, char_ptr, "state");
+                return Err(());
+            }
+        };
+        if !line_is_finished(tail, char_end_ptr) {
+            note_body_fail(fail, tail, "state");
+            return Err(());
+        }
+        char_ptr = tail;
+        fields.push(f);
+    }
+    Ok((
+        RawStateDecl {
+            name: state_name,
+            generic_params,
+            fields,
+            static_asserts,
+        },
+        char_ptr,
+    ))
 }
 unsafe fn try_parse_struct_field(
     mut char_ptr: *const u8,
@@ -2592,6 +3313,8 @@ pub unsafe fn try_parse_sequence_decl(
     char_ptr = tail;
     let (proc_name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
     char_ptr = tail;
+    let (generic_params, tail) = try_parse_opt_generic_params(char_ptr, char_end_ptr)?;
+    char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
     let outcome = parse_arg_tuple(char_ptr, char_end_ptr);
@@ -2630,6 +3353,7 @@ pub unsafe fn try_parse_sequence_decl(
     }
     let res = RawSequenceDecl {
         name: proc_name,
+        generic_params,
         args,
         body: stmts,
     };
@@ -2834,6 +3558,8 @@ pub unsafe fn try_parse_graph_decl(
     char_ptr = tail;
     let (graph_name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
     char_ptr = tail;
+    let (generic_params, tail) = try_parse_opt_generic_params(char_ptr, char_end_ptr)?;
+    char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
     let (args, tail) = parse_arg_tuple(char_ptr, char_end_ptr)?;
@@ -2866,7 +3592,7 @@ pub unsafe fn try_parse_graph_decl(
         char_ptr = tail;
     }
 
-    Ok((RawGraphDecl { name: graph_name, args, body }, char_ptr))
+    Ok((RawGraphDecl { name: graph_name, generic_params, args, body }, char_ptr))
 }
 
 /// `extern name (pipes)`, on one line and with nothing under it.
@@ -2971,6 +3697,12 @@ unsafe fn try_parse_graph_instance(
 ) -> Result<(RawGraphInstance, *const u8), ()> {
     let (module, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
     char_ptr = tail;
+    let (_, after_ws) = skip_whitespaces(char_ptr, char_end_ptr);
+    let (generic_args, tail) = match try_parse_generic_args(after_ws, char_end_ptr) {
+        Ok(v) => v,
+        Err(()) => (Vec::new(), after_ws),
+    };
+    char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
     let (matched, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "(");
@@ -2985,7 +3717,7 @@ unsafe fn try_parse_graph_instance(
     let (_, tail) = skip_trivia(char_ptr, char_end_ptr);
     let (empty, tail) = strip_prefix_on_match(tail, char_end_ptr, ")");
     if empty {
-        return Ok((RawGraphInstance { module, args }, tail));
+        return Ok((RawGraphInstance { module, generic_args, args }, tail));
     }
     loop {
         let (_, tail) = skip_trivia(char_ptr, char_end_ptr);
@@ -3007,7 +3739,7 @@ unsafe fn try_parse_graph_instance(
         }
         return Err(());
     }
-    Ok((RawGraphInstance { module, args }, char_ptr))
+    Ok((RawGraphInstance { module, generic_args, args }, char_ptr))
 }
 
 /// # Safety
@@ -3035,6 +3767,8 @@ pub unsafe fn try_parse_process_decl(
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
     let (proc_name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+    char_ptr = tail;
+    let (generic_params, tail) = try_parse_opt_generic_params(char_ptr, char_end_ptr)?;
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
@@ -3072,6 +3806,7 @@ pub unsafe fn try_parse_process_decl(
     }
     let res = RawProcessDecl {
         name: proc_name,
+        generic_params,
         args,
         body: stmts,
     };
@@ -3098,6 +3833,8 @@ pub unsafe fn try_parse_function_decl(
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
     let (func_name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+    char_ptr = tail;
+    let (generic_params, tail) = try_parse_opt_generic_params(char_ptr, char_end_ptr)?;
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
@@ -3153,11 +3890,144 @@ pub unsafe fn try_parse_function_decl(
     }
     let res = RawFunctionDecl {
         name: func_name,
+        generic_params,
         args,
         return_type,
         body: stmts,
     };
     Ok((res, char_ptr))
+}
+
+unsafe fn try_parse_impl_method_decl(
+    mut char_ptr: *const u8,
+    char_end_ptr: *const u8,
+    anchor_depth: u32,
+    keyword: &'static str,
+    fail: &mut Option<BodyFail>,
+) -> Result<((Option<SelfReceiver>, RawFunctionDecl), *const u8), ()> {
+    let (matched, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, keyword);
+    if !matched || !any_delimiter_present(tail, char_end_ptr) {
+        return Err(());
+    }
+    char_ptr = tail;
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    let (func_name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+    char_ptr = tail;
+    let (generic_params, tail) = try_parse_opt_generic_params(char_ptr, char_end_ptr)?;
+    char_ptr = tail;
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    let (receiver, args, tail) = parse_method_arg_tuple(char_ptr, char_end_ptr)?;
+    char_ptr = tail;
+
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    let (has_ret_type, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "->");
+    let mut return_type = None;
+    if has_ret_type {
+        char_ptr = tail;
+        let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+        char_ptr = tail;
+        let (ty, tail) = try_parse_type_expr(char_ptr, char_end_ptr)?;
+        return_type = Some(ty);
+        char_ptr = tail;
+    }
+
+    let (body_ancore_depth, _) = skip_trivia(char_ptr, char_end_ptr);
+    if anchor_depth >= body_ancore_depth {
+        return Err(());
+    }
+
+    let mut stmts = Vec::new();
+    loop {
+        let (stmt_depth, tail) = skip_trivia(char_ptr, char_end_ptr);
+        if stmt_depth != body_ancore_depth {
+            break;
+        }
+        char_ptr = tail;
+        let (inner_stmt, tail) =
+            match parse_proc_inner_stmt(char_ptr, char_end_ptr, body_ancore_depth) {
+                Ok(v) => v,
+                Err(()) => {
+                    note_body_fail(fail, char_ptr, keyword);
+                    return Err(());
+                }
+            };
+        stmts.push(inner_stmt);
+        char_ptr = tail;
+    }
+    let decl = RawFunctionDecl {
+        name: func_name,
+        generic_params,
+        args,
+        return_type,
+        body: stmts,
+    };
+    Ok(((receiver, decl), char_ptr))
+}
+
+/// # Safety
+///
+/// `char_ptr` and `char_end_ptr` must bracket one live source buffer.
+pub unsafe fn try_parse_impl_decl(
+    mut char_ptr: *const u8,
+    char_end_ptr: *const u8,
+    anchor_depth: u32,
+    fail: &mut Option<BodyFail>,
+) -> Result<(RawImplDecl, *const u8), ()> {
+    let kw_start = char_ptr;
+    let (matched, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "impl");
+    if !matched || !any_delimiter_present(tail, char_end_ptr) {
+        return Err(());
+    }
+    let keyword = AlphanumSpan::from_raw(kw_start, 4);
+    char_ptr = tail;
+    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = tail;
+    let (target, tail) = try_parse_type_expr(char_ptr, char_end_ptr)?;
+    if !line_is_finished(tail, char_end_ptr) {
+        return Err(());
+    }
+    char_ptr = tail;
+
+    let (body_depth, _) = skip_trivia(char_ptr, char_end_ptr);
+    if anchor_depth >= body_depth {
+        return Err(());
+    }
+
+    let mut items = Vec::new();
+    loop {
+        let (item_depth, tail) = skip_trivia(char_ptr, char_end_ptr);
+        if item_depth != body_depth {
+            break;
+        }
+        char_ptr = tail;
+        if let Ok((cdecl, tail)) = try_parse_const_decl(char_ptr, char_end_ptr, body_depth)
+            && line_is_finished(tail, char_end_ptr)
+        {
+            items.push(RawImplItem::Const(cdecl));
+            char_ptr = tail;
+            continue;
+        }
+        if let Ok(((receiver, decl), tail)) =
+            try_parse_impl_method_decl(char_ptr, char_end_ptr, body_depth, "fun", fail)
+        {
+            items.push(RawImplItem::Fun { receiver, decl });
+            char_ptr = tail;
+            continue;
+        }
+        if let Ok(((receiver, decl), tail)) =
+            try_parse_impl_method_decl(char_ptr, char_end_ptr, body_depth, "proc", fail)
+        {
+            items.push(RawImplItem::Proc { receiver, decl });
+            char_ptr = tail;
+            continue;
+        }
+        note_body_fail(fail, char_ptr, "impl");
+        return Err(());
+    }
+    Ok((RawImplDecl { keyword, target, items }, char_ptr))
 }
 
 /// # Safety
@@ -3220,6 +4090,12 @@ pub unsafe fn parse_top_level(
             continue;
         }
 
+        if let Ok((state_decl, tail)) = try_parse_state_decl(tail, end, depth, &mut fail) {
+            char_ptr = tail;
+            items.push(TopLevelDecl::StateDecl(state_decl));
+            continue;
+        }
+
         if let Ok((enum_decl, tail)) = try_parse_enum_decl(tail, end, depth, &mut fail) {
             char_ptr = tail;
             items.push(TopLevelDecl::EnumDecl(enum_decl));
@@ -3235,6 +4111,36 @@ pub unsafe fn parse_top_level(
         if let Ok((extern_decl, tail)) = try_parse_extern_decl(tail, end) {
             char_ptr = tail;
             items.push(TopLevelDecl::ExternDecl(extern_decl));
+            continue;
+        }
+
+        if let Ok((const_decl, tail)) = try_parse_const_decl(tail, end, depth)
+            && line_is_finished(tail, end)
+        {
+            char_ptr = tail;
+            items.push(TopLevelDecl::ConstDecl(const_decl));
+            continue;
+        }
+
+        if let Ok((alias_decl, tail)) = try_parse_type_alias_decl(tail, end)
+            && line_is_finished(tail, end)
+        {
+            char_ptr = tail;
+            items.push(TopLevelDecl::TypeAliasDecl(alias_decl));
+            continue;
+        }
+
+        if let Ok((sa, tail)) = try_parse_static_assert(tail, end, depth)
+            && line_is_finished(tail, end)
+        {
+            char_ptr = tail;
+            items.push(TopLevelDecl::StaticAssert(sa));
+            continue;
+        }
+
+        if let Ok((impl_decl, tail)) = try_parse_impl_decl(tail, end, depth, &mut fail) {
+            char_ptr = tail;
+            items.push(TopLevelDecl::ImplDecl(impl_decl));
             continue;
         }
 

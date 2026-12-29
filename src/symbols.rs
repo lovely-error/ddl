@@ -14,8 +14,10 @@ use std::collections::HashMap;
 
 use crate::diag::{Diag, DiagSink};
 use crate::lex::{AlphanumSpan, ArgTypeQualifier};
-use crate::parse::{EnumDecl, FunctionDecl, StructDecl, anumspan_to_str};
-use crate::ty::{Ty, bits_for, const_eval};
+use crate::parse::{
+    ConstDecl, EnumDecl, FunctionDecl, StaticAssert, StructDecl, TypeAliasDecl, anumspan_to_str,
+};
+use crate::ty::{Ty, bits_for, const_eval_folded_with, const_eval_with};
 
 #[derive(Debug, Clone)]
 pub struct EnumDef {
@@ -129,6 +131,9 @@ pub struct FuncSig {
     pub name: String,
     /// `(name, direction, ty)` in declaration order.
     pub params: Vec<(String, ParamDir, Ty)>,
+    /// Declared `-> T` return type, if present. Cannot coexist with explicit
+    /// `out` parameters, though it coexists freely with `inout` parameters.
+    pub return_ty: Option<Ty>,
 }
 
 /// How a parameter passes, from desc.md:82-87.
@@ -173,29 +178,51 @@ impl FuncSig {
 
 #[derive(Debug, Default)]
 pub struct Symbols {
+    pub consts: HashMap<String, (u128, Option<u32>)>,
+    pub type_aliases: HashMap<String, Ty>,
     pub enums: HashMap<String, EnumDef>,
     pub structs: HashMap<String, StructDef>,
     pub funcs: HashMap<String, FuncSig>,
-    /// Variant name to owning enum. Variants are visible unqualified, because
-    /// that is how the generated k2g_pkg is written and used -- `LB_ADD`,
-    /// never `lb_e::LB_ADD`.
-    variant_owner: HashMap<String, String>,
+    /// Variant name to all enums declaring it. A bare variant resolves
+    /// unqualified when unique (or guided by an expected enum type); when
+    /// several enums share a variant name (e.g. `None` / `Some`), callers use
+    /// `.Variant` or `Enum::Variant`.
+    variant_owners: HashMap<String, Vec<String>>,
 }
 
 impl Symbols {
     pub fn lookup_type(&self, name: &str) -> Option<Ty> {
+        if let Some(t) = self.type_aliases.get(name) {
+            return Some(t.clone());
+        }
         if let Some(e) = self.enums.get(name) {
             return Some(e.ty());
         }
         self.structs.get(name).map(|s| s.ty())
     }
 
-    /// Resolves an unqualified variant name to its enum and discriminant.
+    /// Resolves an unqualified variant name to its enum and discriminant when
+    /// exactly one enum declares that variant.
     pub fn lookup_variant(&self, variant: &str) -> Option<(&EnumDef, u128)> {
-        let owner = self.variant_owner.get(variant)?;
-        let def = self.enums.get(owner)?;
+        let owners = self.variant_owners.get(variant)?;
+        if owners.len() != 1 {
+            return None;
+        }
+        let def = self.enums.get(&owners[0])?;
         let discriminant = def.discriminant_of(variant)?;
         Some((def, discriminant))
+    }
+
+    /// Resolves a variant specifically on `enum_name`.
+    pub fn lookup_variant_in(&self, enum_name: &str, variant: &str) -> Option<(&EnumDef, u128)> {
+        let def = self.enums.get(enum_name)?;
+        let discriminant = def.discriminant_of(variant)?;
+        Some((def, discriminant))
+    }
+
+    /// All enums declaring `variant`, if any.
+    pub fn variant_owners_of(&self, variant: &str) -> Option<&[String]> {
+        self.variant_owners.get(variant).map(|v| v.as_slice())
     }
 }
 
@@ -224,29 +251,41 @@ pub fn build(
     funcs: &[FunctionDecl],
     sink: &mut DiagSink,
 ) -> Symbols {
+    build_all(&[], &[], &[], enums, structs, funcs, sink)
+}
+
+pub fn build_all(
+    consts: &[ConstDecl],
+    type_aliases: &[TypeAliasDecl],
+    static_asserts: &[StaticAssert],
+    enums: &[EnumDecl],
+    structs: &[StructDecl],
+    funcs: &[FunctionDecl],
+    sink: &mut DiagSink,
+) -> Symbols {
     let mut syms = Symbols::default();
 
-    // Tags first. A discriminant is a constant and a tag width is either
-    // written down or implied by the largest one, so neither waits on a type.
-    let mut shells: Vec<Option<EnumShell>> = Vec::with_capacity(enums.len());
-    for decl in enums {
-        let shell = build_enum_shell(decl, sink);
-        if let Some(shell) = &shell {
-            register_variants(&mut syms, decl, shell, sink);
-        }
-        shells.push(shell);
-    }
-
-    // A declaration still waiting for a type it names.
+    // Consts, type aliases, enum shells, enum payloads, and structs resolve
+    // together on one worklist so declarations may reference each other in any
+    // order (e.g. `const W = @width(addr_t)` or `struct s { a: [u8; N] }`).
     enum Pending {
-        Enum(usize),
+        Const(usize),
+        TypeAlias(usize),
+        EnumShell(usize),
+        EnumBody(usize),
         Struct(usize),
     }
+
+    let mut shells: Vec<Option<EnumShell>> = (0..enums.len()).map(|_| None).collect();
     let mut pending: Vec<Pending> = Vec::new();
-    for (ix, shell) in shells.iter().enumerate() {
-        if shell.is_some() {
-            pending.push(Pending::Enum(ix));
-        }
+    for ix in 0..consts.len() {
+        pending.push(Pending::Const(ix));
+    }
+    for ix in 0..type_aliases.len() {
+        pending.push(Pending::TypeAlias(ix));
+    }
+    for ix in 0..enums.len() {
+        pending.push(Pending::EnumShell(ix));
     }
     for ix in 0..structs.len() {
         pending.push(Pending::Struct(ix));
@@ -256,29 +295,66 @@ pub fn build(
         let mut progress = false;
         let mut still: Vec<Pending> = Vec::new();
         for item in pending {
-            let finished = match &item {
-                Pending::Enum(ix) => {
-                    let shell = shells[*ix].as_ref().expect("only present shells are pending");
-                    match finish_enum(&enums[*ix], shell, &syms) {
-                        Ok(def) => {
-                            register_named(&mut syms, &enums[*ix].name, Named::Enum(def), sink);
-                            true
+            match item {
+                Pending::Const(ix) => {
+                    let decl = &consts[ix];
+                    match const_eval_folded_with(&decl.value, &syms) {
+                        Ok(folded) => {
+                            let name = anumspan_to_str(&decl.name).to_string();
+                            match syms.consts.entry(name.clone()) {
+                                std::collections::hash_map::Entry::Occupied(_) => {
+                                    sink.err_at(
+                                        &decl.name,
+                                        format!("const `{}` is declared more than once", name),
+                                    );
+                                }
+                                std::collections::hash_map::Entry::Vacant(v) => {
+                                    v.insert(folded);
+                                }
+                            }
+                            progress = true;
                         }
-                        Err(_) => false,
+                        Err(_) => still.push(Pending::Const(ix)),
                     }
                 }
-                Pending::Struct(ix) => match build_struct_quiet(&structs[*ix], &syms) {
-                    Ok(def) => {
-                        register_named(&mut syms, &structs[*ix].name, Named::Struct(def), sink);
-                        true
+                Pending::TypeAlias(ix) => {
+                    let decl = &type_aliases[ix];
+                    match crate::ty::resolve_type_expr(&decl.target, &syms) {
+                        Ok(ty) => {
+                            register_named(&mut syms, &decl.name, Named::Alias(anumspan_to_str(&decl.name).to_string(), ty), sink);
+                            progress = true;
+                        }
+                        Err(_) => still.push(Pending::TypeAlias(ix)),
                     }
-                    Err(_) => false,
+                }
+                Pending::EnumShell(ix) => {
+                    match build_enum_shell_quiet(&enums[ix], &syms) {
+                        Ok(shell) => {
+                            register_variants(&mut syms, &enums[ix], &shell, sink);
+                            shells[ix] = Some(shell);
+                            still.push(Pending::EnumBody(ix));
+                            progress = true;
+                        }
+                        Err(_) => still.push(Pending::EnumShell(ix)),
+                    }
+                }
+                Pending::EnumBody(ix) => {
+                    let shell = shells[ix].as_ref().expect("shell built before body");
+                    match finish_enum(&enums[ix], shell, &syms) {
+                        Ok(def) => {
+                            register_named(&mut syms, &enums[ix].name, Named::Enum(def), sink);
+                            progress = true;
+                        }
+                        Err(_) => still.push(Pending::EnumBody(ix)),
+                    }
+                }
+                Pending::Struct(ix) => match build_struct_quiet(&structs[ix], &syms) {
+                    Ok(def) => {
+                        register_named(&mut syms, &structs[ix].name, Named::Struct(def), sink);
+                        progress = true;
+                    }
+                    Err(_) => still.push(Pending::Struct(ix)),
                 },
-            };
-            if finished {
-                progress = true;
-            } else {
-                still.push(item);
             }
         }
         pending = still;
@@ -329,13 +405,53 @@ pub fn build(
     let stuck: Vec<String> = pending
         .iter()
         .map(|item| match item {
-            Pending::Enum(ix) => anumspan_to_str(&enums[*ix].name).to_string(),
+            Pending::Const(ix) => anumspan_to_str(&consts[*ix].name).to_string(),
+            Pending::TypeAlias(ix) => anumspan_to_str(&type_aliases[*ix].name).to_string(),
+            Pending::EnumShell(ix) | Pending::EnumBody(ix) => {
+                anumspan_to_str(&enums[*ix].name).to_string()
+            }
             Pending::Struct(ix) => anumspan_to_str(&structs[*ix].name).to_string(),
         })
         .collect();
     for item in &pending {
+        match item {
+            Pending::EnumShell(ix) => {
+                // Report full shell diagnostics (including notes) directly.
+                let _ = build_enum_shell(&enums[*ix], &syms, sink);
+                continue;
+            }
+            Pending::Const(ix) => {
+                let decl = &consts[*ix];
+                let err = const_eval_folded_with(&decl.value, &syms).expect_err("stuck const");
+                let missing = err.missing_name();
+                if let Some(m) = missing
+                    && stuck.contains(&m)
+                {
+                    let mine = anumspan_to_str(&decl.name);
+                    sink.push(
+                        Diag::error(
+                            sink.map().span_of(&decl.name),
+                            format!("const `{}` depends on itself in a cycle", mine),
+                        )
+                        .with_note(format!("it references `{}`, which depends on `{}`", m, mine)),
+                    );
+                } else {
+                    sink.err_at(
+                        &decl.name,
+                        format!("const `{}` {}", anumspan_to_str(&decl.name), err.reason()),
+                    );
+                }
+                continue;
+            }
+            _ => {}
+        }
         let (at, err) = match item {
-            Pending::Enum(ix) => {
+            Pending::TypeAlias(ix) => {
+                let decl = &type_aliases[*ix];
+                let e = crate::ty::resolve_type_expr(&decl.target, &syms).expect_err("stuck alias");
+                (decl.name.clone(), (decl.name.clone(), e.message(), e.missing_type_name()))
+            }
+            Pending::EnumBody(ix) => {
                 let shell = shells[*ix].as_ref().expect("only present shells are pending");
                 (
                     enums[*ix].name.clone(),
@@ -346,6 +462,7 @@ pub fn build(
                 structs[*ix].name.clone(),
                 build_struct_quiet(&structs[*ix], &syms).expect_err("it did not finish"),
             ),
+            Pending::Const(_) | Pending::EnumShell(_) => unreachable!(),
         };
         let (span, message, missing) = err;
         let names_a_stuck_declaration = missing.as_ref().is_some_and(|m| stuck.contains(m));
@@ -369,6 +486,17 @@ pub fn build(
         sink.push(diag);
     }
 
+    // Evaluate top-level and struct-level `@static_assert`s once all consts and
+    // types are known.
+    for sa in static_asserts {
+        check_static_assert(sa, &syms, sink);
+    }
+    for st in structs {
+        for sa in &st.static_asserts {
+            check_static_assert(sa, &syms, sink);
+        }
+    }
+
     for decl in funcs {
         if let Some(sig) = build_func(decl, &syms, sink) {
             let name_is_taken = syms.funcs.contains_key(&sig.name);
@@ -382,6 +510,32 @@ pub fn build(
     syms
 }
 
+fn check_static_assert(sa: &StaticAssert, syms: &Symbols, sink: &mut DiagSink) {
+    match const_eval_with(&sa.cond, syms) {
+        Ok(0) => {
+            let msg = sa
+                .message
+                .as_ref()
+                .map(|m| {
+                    m.pieces
+                        .iter()
+                        .map(|p| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_else(|| "static assertion failed".to_string());
+            sink.err_at(&sa.anchor, msg);
+        }
+        Ok(_) => {}
+        Err(e) => {
+            sink.err_at(
+                &sa.anchor,
+                format!("`@static_assert` condition {}", e.reason()),
+            );
+        }
+    }
+}
+
 /// An enum's tag, before its payloads are known.
 struct EnumShell {
     name: String,
@@ -392,14 +546,18 @@ struct EnumShell {
 enum Named {
     Enum(EnumDef),
     Struct(StructDef),
+    Alias(String, Ty),
 }
 
 fn register_named(syms: &mut Symbols, at: &AlphanumSpan, def: Named, sink: &mut DiagSink) {
     let name = match &def {
         Named::Enum(e) => e.name.clone(),
         Named::Struct(s) => s.name.clone(),
+        Named::Alias(n, _) => n.clone(),
     };
-    let name_is_taken = syms.enums.contains_key(&name) || syms.structs.contains_key(&name);
+    let name_is_taken = syms.enums.contains_key(&name)
+        || syms.structs.contains_key(&name)
+        || syms.type_aliases.contains_key(&name);
     if name_is_taken {
         sink.err_at(at, format!("`{}` is declared more than once", name));
         return;
@@ -411,24 +569,34 @@ fn register_named(syms: &mut Symbols, at: &AlphanumSpan, def: Named, sink: &mut 
         Named::Struct(s) => {
             syms.structs.insert(name, s);
         }
+        Named::Alias(n, t) => {
+            syms.type_aliases.insert(n, t);
+        }
     }
 }
 
-/// Variant names are visible unqualified, and that does not wait on a payload.
+/// Registers every variant under its owning enum. Duplicate variant names
+/// within the SAME enum are rejected; distinct enums may share variant names
+/// (e.g. `None` / `Some`), resolved via `.Variant` or `Enum::Variant`.
 fn register_variants(
     syms: &mut Symbols,
     decl: &EnumDecl,
     shell: &EnumShell,
     sink: &mut DiagSink,
 ) {
+    let mut local_seen = std::collections::HashSet::new();
     for (variant, _) in &shell.variants {
-        let previous = syms.variant_owner.insert(variant.clone(), shell.name.clone());
-        if let Some(other) = previous {
+        if !local_seen.insert(variant.as_str()) {
             sink.err_at(
                 &decl.name,
-                format!("variant `{}` is already declared by `{}`", variant, other),
+                format!("variant `{}` is declared more than once in `{}`", variant, shell.name),
             );
+            continue;
         }
+        syms.variant_owners
+            .entry(variant.clone())
+            .or_default()
+            .push(shell.name.clone());
     }
 }
 
@@ -522,7 +690,43 @@ fn build_struct_quiet(decl: &StructDecl, syms: &Symbols) -> Result<StructDef, Re
     Ok(def)
 }
 
-fn build_enum_shell(decl: &EnumDecl, sink: &mut DiagSink) -> Option<EnumShell> {
+fn build_enum_shell_quiet(decl: &EnumDecl, syms: &Symbols) -> Result<EnumShell, ()> {
+    let name = anumspan_to_str(&decl.name).to_string();
+    let mut variants: Vec<(String, u128)> = Vec::new();
+    let mut next_discriminant: Option<u128> = Some(0);
+
+    for variant in &decl.variants {
+        let vname = anumspan_to_str(&variant.name).to_string();
+        let discriminant = match variant.discriminant() {
+            None => next_discriminant.ok_or(())?,
+            Some(expr) => const_eval_with(expr, syms).map_err(|_| ())?,
+        };
+        if variants.iter().any(|(_, d)| *d == discriminant) {
+            return Err(());
+        }
+        variants.push((vname, discriminant));
+        next_discriminant = discriminant.checked_add(1);
+    }
+    if variants.is_empty() {
+        return Err(());
+    }
+    let largest = variants.iter().map(|(_, d)| *d).max().unwrap_or(0);
+    let needed_width = bits_for(largest);
+    let width = match &decl.tag_type {
+        None => needed_width,
+        Some(t) => {
+            let declared = crate::ty::resolve_type_expr(t, syms).map_err(|_| ())?;
+            let declared_width = declared.bit_width();
+            if declared_width < needed_width {
+                return Err(());
+            }
+            declared_width
+        }
+    };
+    Ok(EnumShell { name, variants, tag_width: width })
+}
+
+fn build_enum_shell(decl: &EnumDecl, syms: &Symbols, sink: &mut DiagSink) -> Option<EnumShell> {
     let name = anumspan_to_str(&decl.name).to_string();
     let mut variants: Vec<(String, u128)> = Vec::new();
     // `None` once the previous discriminant was `u128::MAX`. A maximal value
@@ -547,7 +751,7 @@ fn build_enum_shell(decl: &EnumDecl, sink: &mut DiagSink) -> Option<EnumShell> {
                     return None;
                 }
             },
-            Some(expr) => match const_eval(expr) {
+            Some(expr) => match const_eval_with(expr, syms) {
                 Ok(v) => v,
                 Err(e) => {
                     sink.err_at(&variant.name, format!("discriminant {}", e.reason()));
@@ -580,7 +784,7 @@ fn build_enum_shell(decl: &EnumDecl, sink: &mut DiagSink) -> Option<EnumShell> {
     let width = match &decl.tag_type {
         None => needed_width,
         Some(t) => {
-            let declared = match crate::ty::resolve_type_expr(t, &Symbols::default()) {
+            let declared = match crate::ty::resolve_type_expr(t, syms) {
                 Ok(ty) => ty,
                 Err(e) => {
                     sink.err_at(&decl.name, e.message());
@@ -613,6 +817,7 @@ fn build_enum_shell(decl: &EnumDecl, sink: &mut DiagSink) -> Option<EnumShell> {
 fn build_func(decl: &FunctionDecl, syms: &Symbols, sink: &mut DiagSink) -> Option<FuncSig> {
     let name = anumspan_to_str(&decl.name).to_string();
     let mut params = Vec::new();
+    let mut has_explicit_out = false;
 
     for arg in &decl.args.entries {
         let pname = anumspan_to_str(&arg.arg_name).to_string();
@@ -625,7 +830,10 @@ fn build_func(decl: &FunctionDecl, syms: &Symbols, sink: &mut DiagSink) -> Optio
         };
         let dir = match arg.qualifier {
             ArgTypeQualifier::In => ParamDir::In,
-            ArgTypeQualifier::Out => ParamDir::Out,
+            ArgTypeQualifier::Out => {
+                has_explicit_out = true;
+                ParamDir::Out
+            }
             ArgTypeQualifier::Inout => ParamDir::InOut,
             _ => {
                 sink.err_at(
@@ -637,5 +845,32 @@ fn build_func(decl: &FunctionDecl, syms: &Symbols, sink: &mut DiagSink) -> Optio
         };
         params.push((pname, dir, ty));
     }
-    Some(FuncSig { name, params })
+    let return_ty = match &decl.return_type {
+        Some(ret) => {
+            let ty = match crate::ty::resolve_type_expr(ret, syms) {
+                Ok(t) => t,
+                Err(e) => {
+                    sink.err_at(&decl.name, e.message());
+                    return None;
+                }
+            };
+            if ty.contains_memory() {
+                sink.err_at(&decl.name, "a function cannot return storage (`#[impl(...)]`)");
+                return None;
+            }
+            if has_explicit_out {
+                sink.push(
+                    Diag::error(
+                        sink.map().span_of(&decl.name),
+                        format!("`{}` declares both a `->` return type and an `out` parameter", name),
+                    )
+                    .with_note("use `-> T` for a single returned value (with optional `inout` parameters), or `out` parameters for multiple results"),
+                );
+                return None;
+            }
+            Some(ty)
+        }
+        None => None,
+    };
+    Some(FuncSig { name, params, return_ty })
 }

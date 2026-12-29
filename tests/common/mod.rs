@@ -18,17 +18,33 @@ pub fn modules(src: &str) -> Vec<Module> {
     let map = SourceMap::new("regression.ddl", src);
     let parsed = ddl::driver::parse_source(&map).unwrap();
     let mut sink = DiagSink::new(&map);
-    let (mut es, mut ss, mut fs, mut ps) = (vec![], vec![], vec![], vec![]);
+    let (mut cs, mut ts, mut sas) = (vec![], vec![], vec![]);
+    let (mut es, mut ss, mut sts, mut fs, mut ps) = (vec![], vec![], vec![], vec![], vec![]);
     let mut sequences = vec![];
+    let mut graphs = vec![];
+    let mut externs = vec![];
+    let mut impls = vec![];
     for d in &parsed.decls {
         // All ASTs borrow map until lowering finishes.
         unsafe {
             match d {
+                TopLevelDecl::ConstDecl(c) => {
+                    cs.push(resolve_precedence_for_const(map.base_ptr(), c).unwrap())
+                }
+                TopLevelDecl::TypeAliasDecl(t) => {
+                    ts.push(resolve_precedence_for_type_alias(map.base_ptr(), t).unwrap())
+                }
+                TopLevelDecl::StaticAssert(sa) => {
+                    sas.push(resolve_precedence_for_static_assert(map.base_ptr(), sa).unwrap())
+                }
                 TopLevelDecl::EnumDecl(e) => {
                     es.push(resolve_precedence_for_enum(map.base_ptr(), e).unwrap())
                 }
                 TopLevelDecl::StructDecl(s) => {
                     ss.push(resolve_precedence_for_struct(map.base_ptr(), s).unwrap())
+                }
+                TopLevelDecl::StateDecl(st) => {
+                    sts.push(resolve_precedence_for_state(map.base_ptr(), st).unwrap())
                 }
                 TopLevelDecl::FunctionStmt(f) => {
                     fs.push(resolve_precedence_for_function(map.base_ptr(), f).unwrap())
@@ -39,11 +55,50 @@ pub fn modules(src: &str) -> Vec<Module> {
                 TopLevelDecl::SequenceDecl(s) => {
                     sequences.push(resolve_precedence_for_sequence(map.base_ptr(), s).unwrap())
                 }
-                _ => panic!("unsupported test declaration"),
+                TopLevelDecl::GraphDecl(g) => {
+                    graphs.push(resolve_precedence_for_graph(map.base_ptr(), g).unwrap())
+                }
+                TopLevelDecl::ExternDecl(e) => {
+                    externs.push(resolve_precedence_for_extern(map.base_ptr(), e).unwrap())
+                }
+                TopLevelDecl::ImplDecl(im) => {
+                    impls.push(resolve_precedence_for_impl(map.base_ptr(), im).unwrap())
+                }
             }
         }
     }
-    let syms = ddl::symbols::build(&es, &ss, &fs, &mut sink);
+    let mono_prog = ddl::mono::monomorphize(
+        &map,
+        ddl::mono::ProgramAst {
+            consts: cs,
+            type_aliases: ts,
+            static_asserts: sas,
+            enums: es,
+            structs: ss,
+            states: sts,
+            funcs: fs,
+            procs: ps,
+            seqs: sequences,
+            graphs,
+            externs,
+            impls,
+            state_methods: vec![],
+        },
+        &mut sink,
+    );
+    let flat_prog = ddl::ir_state::flatten_states(mono_prog, &mut sink);
+    let ddl::mono::ProgramAst {
+        consts: cs,
+        type_aliases: ts,
+        static_asserts: sas,
+        enums: es,
+        structs: ss,
+        funcs: fs,
+        procs: ps,
+        seqs: sequences,
+        ..
+    } = flat_prog;
+    let syms = ddl::symbols::build_all(&cs, &ts, &sas, &es, &ss, &fs, &mut sink);
     let bodies = fs
         .iter()
         .map(|f| (anumspan_to_str(&f.name).to_string(), f))

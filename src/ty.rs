@@ -54,7 +54,7 @@ pub enum Ty {
 }
 
 /// Which FPGA resource the array asks to be built from. desc.md:128.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemKind {
     /// Distributed RAM: one synchronous write port, asynchronous reads.
     /// GowinSynthesis infers SSRAM from exactly that shape, measured at
@@ -193,6 +193,8 @@ pub enum TyError {
     UnknownType(String),
     /// `u0` / `i0`, or a width that does not fit in u32.
     BadWidth(String),
+    /// Computed scalar width (`u<expr>`) that would not fold.
+    BadIntWidth(ConstError),
     /// Array length that would not fold, and what stopped it.
     BadArrayLen(ConstError),
     /// Folded, and not a length: zero, or past what an index could address.
@@ -211,6 +213,7 @@ impl TyError {
                 n
             ),
             TyError::BadWidth(n) => format!("`{}` has an invalid width", n),
+            TyError::BadIntWidth(e) => format!("integer width {}", e.reason()),
             TyError::BadArrayLen(e) => format!("array length {}", e.reason()),
             // Two ends, and they are different mistakes: nothing to hold, and
             // more than an index could reach. One message covering both would
@@ -239,6 +242,8 @@ impl TyError {
     pub fn missing_type_name(&self) -> Option<String> {
         match self {
             TyError::UnknownType(n) => Some(n.clone()),
+            TyError::BadArrayLen(ConstError::UnknownRef(n))
+            | TyError::BadIntWidth(ConstError::UnknownRef(n)) => Some(n.clone()),
             _ => None,
         }
     }
@@ -286,7 +291,7 @@ pub fn resolve_type_expr(expr: &PrecTypeExpr, syms: &Symbols) -> Result<Ty, TyEr
         }
         PrecTypeExpr::Array(elem, len) => {
             let elem = resolve_type_expr(elem, syms)?;
-            let len = const_eval(len).map_err(TyError::BadArrayLen)?;
+            let len = const_eval_with(len, syms).map_err(TyError::BadArrayLen)?;
             let len_is_usable = len > 0 && len <= u32::MAX as u128;
             if !len_is_usable {
                 return Err(TyError::ArrayLenOutOfRange(len));
@@ -311,7 +316,7 @@ pub fn resolve_type_expr(expr: &PrecTypeExpr, syms: &Symbols) -> Result<Ty, TyEr
             if elem_ty.contains_memory() {
                 return Err(TyError::Unsupported("a memory of memories".to_string()));
             }
-            let len = const_eval(len).map_err(TyError::BadArrayLen)?;
+            let len = const_eval_with(len, syms).map_err(TyError::BadArrayLen)?;
             let len_is_usable = len > 0 && len <= u32::MAX as u128;
             if !len_is_usable {
                 return Err(TyError::ArrayLenOutOfRange(len));
@@ -322,6 +327,17 @@ pub fn resolve_type_expr(expr: &PrecTypeExpr, syms: &Symbols) -> Result<Ty, TyEr
             }
             Ok(ty)
         }
+        PrecTypeExpr::IntWidth { signed, width } => {
+            let w = const_eval_with(width, syms).map_err(TyError::BadIntWidth)?;
+            if w == 0 || w > u32::MAX as u128 {
+                let prefix = if *signed { "i" } else { "u" };
+                return Err(TyError::BadWidth(format!("{}{}", prefix, w)));
+            }
+            Ok(if *signed { Ty::SInt(w as u32) } else { Ty::UInt(w as u32) })
+        }
+        PrecTypeExpr::Generic { name, .. } => {
+            Err(TyError::UnknownType(anumspan_to_str(name).to_string()))
+        }
     }
 }
 
@@ -330,8 +346,12 @@ pub fn resolve_type_expr(expr: &PrecTypeExpr, syms: &Symbols) -> Result<Ty, TyEr
 #[derive(Debug, Clone)]
 pub enum ConstError {
     NotConstant,
+    /// A referenced name not present in `Symbols` yet (either a runtime
+    /// variable, or a `const`/type still waiting in the worklist).
+    UnknownRef(String),
     DivideByZero,
     Overflow,
+    InvalidArg(String),
 }
 
 impl ConstError {
@@ -343,11 +363,21 @@ impl ConstError {
     /// waiting for a value the compiler does not have; `[u32; 8 / 0]` has every
     /// value it needs and no answer. Reporting the second as the first sends a
     /// reader looking for a runtime variable that is not there.
-    pub fn reason(&self) -> &'static str {
+    pub fn reason(&self) -> std::borrow::Cow<'static, str> {
         match self {
-            ConstError::NotConstant => "must be a constant known at compile time",
-            ConstError::DivideByZero => "divides by zero",
-            ConstError::Overflow => "overflows a 128-bit constant",
+            ConstError::NotConstant | ConstError::UnknownRef(_) => {
+                std::borrow::Cow::Borrowed("must be a constant known at compile time")
+            }
+            ConstError::DivideByZero => std::borrow::Cow::Borrowed("divides by zero"),
+            ConstError::Overflow => std::borrow::Cow::Borrowed("overflows a 128-bit constant"),
+            ConstError::InvalidArg(msg) => std::borrow::Cow::Owned(msg.clone()),
+        }
+    }
+
+    pub fn missing_name(&self) -> Option<String> {
+        match self {
+            ConstError::UnknownRef(n) => Some(n.clone()),
+            _ => None,
         }
     }
 }
@@ -359,7 +389,22 @@ impl ConstError {
 /// and on width casts in expressions (docs/bring-up.md). Emitting a folded
 /// literal is the only safe option, so folding must happen in the compiler.
 pub fn const_eval(expr: &PrecResExpr) -> Result<u128, ConstError> {
-    fold(expr).map(|f| f.value)
+    fold(expr, &Symbols::default()).map(|f| f.value)
+}
+
+/// Folds an expression to a compile-time constant using `const`s and types
+/// already registered in `syms`.
+pub fn const_eval_with(expr: &PrecResExpr, syms: &Symbols) -> Result<u128, ConstError> {
+    fold(expr, syms).map(|f| f.value)
+}
+
+/// Folds an expression and also returns the optional hardware width it carries
+/// (`None` for the mathematical unsized domain, `Some(w)` for sized literals).
+pub fn const_eval_folded_with(
+    expr: &PrecResExpr,
+    syms: &Symbols,
+) -> Result<(u128, Option<u32>), ConstError> {
+    fold(expr, syms).map(|f| (f.value, f.width))
 }
 
 /// A folded constant together with the width it carries.
@@ -445,8 +490,23 @@ fn result_width(op: BuiltinOp, lhs: Option<u32>, rhs: Option<u32>) -> Option<u32
     }
 }
 
-fn fold(expr: &PrecResExpr) -> Result<Folded, ConstError> {
+fn fold(expr: &PrecResExpr, syms: &Symbols) -> Result<Folded, ConstError> {
     match expr {
+        PrecResExpr::Ref(span) => {
+            let name = anumspan_to_str(span);
+            if let Some(&(value, width)) = syms.consts.get(name) {
+                Ok(Folded::wrapped(value, width))
+            } else {
+                Err(ConstError::UnknownRef(name.to_string()))
+            }
+        }
+        PrecResExpr::WidthOf(ty_expr) => match resolve_type_expr(ty_expr, syms) {
+            Ok(ty) => Ok(Folded::math(ty.bit_width() as u128)),
+            Err(e) => match e.missing_type_name() {
+                Some(n) => Err(ConstError::UnknownRef(n)),
+                None => Err(ConstError::InvalidArg(e.message())),
+            },
+        },
         PrecResExpr::Literal(Literal::IntLiteral { overflow: true, .. }) => {
             Err(ConstError::Overflow)
         }
@@ -458,8 +518,35 @@ fn fold(expr: &PrecResExpr) -> Result<Folded, ConstError> {
                 PrecResExpr::Builtin(op) => op,
                 _ => return Err(ConstError::NotConstant),
             };
+            if matches!(op, BuiltinOp::Clog2 | BuiltinOp::Bits | BuiltinOp::IsPow2) {
+                if args.len() != 1 {
+                    return Err(ConstError::InvalidArg(
+                        "takes exactly one argument".to_string(),
+                    ));
+                }
+                let a = fold(&args[0], syms)?;
+                return match op {
+                    BuiltinOp::Clog2 => {
+                        if a.value == 0 {
+                            Err(ConstError::InvalidArg(
+                                "passes 0 to `@clog2`, which is undefined (must be at least 1)"
+                                    .to_string(),
+                            ))
+                        } else if a.value == 1 {
+                            Ok(Folded::math(0))
+                        } else {
+                            Ok(Folded::math(bits_for(a.value - 1) as u128))
+                        }
+                    }
+                    BuiltinOp::Bits => Ok(Folded::math(bits_for(a.value) as u128)),
+                    BuiltinOp::IsPow2 => {
+                        Ok(Folded::bool(a.value > 0 && (a.value & (a.value - 1)) == 0))
+                    }
+                    _ => unreachable!(),
+                };
+            }
             if args.len() == 1 {
-                let a = fold(&args[0])?;
+                let a = fold(&args[0], syms)?;
                 return match op {
                     BuiltinOp::Neg => Ok(Folded::wrapped(a.value.wrapping_neg(), a.width)),
                     BuiltinOp::BitInvert => Ok(Folded::wrapped(!a.value, a.width)),
@@ -470,8 +557,8 @@ fn fold(expr: &PrecResExpr) -> Result<Folded, ConstError> {
             if args.len() != 2 {
                 return Err(ConstError::NotConstant);
             }
-            let lhs = fold(&args[0])?;
-            let rhs = fold(&args[1])?;
+            let lhs = fold(&args[0], syms)?;
+            let rhs = fold(&args[1], syms)?;
             let (a, b) = (lhs.value, rhs.value);
             let w = result_width(*op, lhs.width, rhs.width);
             // In the hardware domain the answer is what the register holds, so

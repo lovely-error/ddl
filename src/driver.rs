@@ -11,9 +11,11 @@ use crate::diag::{Diag, DiagSink, Severity, SourceMap, Span};
 use crate::ir::{lower_function, lower_process};
 use crate::lex::{AlphanumSpan, find_tab, parse_top_level, TopLevelDecl};
 use crate::parse::{
-    FunctionDecl, anumspan_to_str, resolve_precedence_for_enum, resolve_precedence_for_function,
-    resolve_precedence_for_graph, resolve_precedence_for_process, resolve_precedence_for_sequence,
-    resolve_precedence_for_struct,
+    FunctionDecl, anumspan_to_str, resolve_precedence_for_const, resolve_precedence_for_enum,
+    resolve_precedence_for_function, resolve_precedence_for_graph, resolve_precedence_for_impl,
+    resolve_precedence_for_process, resolve_precedence_for_sequence, resolve_precedence_for_state,
+    resolve_precedence_for_static_assert, resolve_precedence_for_struct,
+    resolve_precedence_for_type_alias,
 };
 use crate::symbols;
 use crate::verilog::{EmitOptions, emit_banner, emit_modules};
@@ -120,7 +122,11 @@ pub fn parse_source<'a>(map: &'a SourceMap) -> Result<Parsed<'a>, Vec<Diag>> {
 
 /// `a \`graph\``, `an \`enum\`` -- the article that reads correctly.
 fn a_kind(kind: &str) -> String {
-    let article = if kind.starts_with('e') { "an" } else { "a" };
+    let article = if kind.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    };
     format!("{} `{}`", article, kind)
 }
 
@@ -130,6 +136,8 @@ fn body_hint(kind: &str) -> &'static str {
         "graph" => "a graph body declares a pipe with `let <name>: buffer <T>`, or instantiates one with `Name(a, b)`",
         "enum" => "an enum body names one variant per line, with either `(<payload type>)` or `= <discriminant>` after the name, and never both",
         "struct" => "a struct body names one field per line, as `<name>: <type>`",
+        "state" => "a state body names one storage field per line, as `<name>: <type> [= <reset>]`",
+        "impl" => "an impl body holds associated `const`, `fun`, or `proc` methods",
         "sequence" => "a sequence body holds statements and `|||` stage cuts",
         _ => "a body holds one statement per line, indented past the declaration",
     }
@@ -258,16 +266,39 @@ fn compile_on_this_stack(
     // Split by kind first, because the symbol table has to exist before any
     // function body is lowered -- that is what makes declarations mutually
     // visible regardless of the order they appear in the file.
+    let mut consts = Vec::new();
+    let mut type_aliases = Vec::new();
+    let mut static_asserts = Vec::new();
     let mut enums = Vec::new();
     let mut structs = Vec::new();
+    let mut states = Vec::new();
     let mut funcs = Vec::new();
     let mut procs = Vec::new();
     let mut seqs = Vec::new();
     let mut graphs = Vec::new();
     let mut externs = Vec::new();
+    let mut impls = Vec::new();
 
     for decl in &parsed.decls {
         match decl {
+            TopLevelDecl::ConstDecl(c) => {
+                match unsafe { resolve_precedence_for_const(base, c) } {
+                    Ok(r) => consts.push(r),
+                    Err(_) => sink.err_at(&c.name, "could not resolve this const"),
+                }
+            }
+            TopLevelDecl::TypeAliasDecl(t) => {
+                match unsafe { resolve_precedence_for_type_alias(base, t) } {
+                    Ok(r) => type_aliases.push(r),
+                    Err(_) => sink.err_at(&t.name, "could not resolve this type alias"),
+                }
+            }
+            TopLevelDecl::StaticAssert(sa) => {
+                match unsafe { resolve_precedence_for_static_assert(base, sa) } {
+                    Ok(r) => static_asserts.push(r),
+                    Err(_) => sink.err_at(&sa.anchor, "could not resolve this `@static_assert`"),
+                }
+            }
             TopLevelDecl::FunctionStmt(f) => {
                 match unsafe { resolve_precedence_for_function(base, f) } {
                     Ok(r) => funcs.push(r),
@@ -292,6 +323,12 @@ fn compile_on_this_stack(
                     Err(_) => sink.err_at(&st.name, "could not resolve this struct"),
                 }
             }
+            TopLevelDecl::StateDecl(st) => {
+                match unsafe { resolve_precedence_for_state(base, st) } {
+                    Ok(r) => states.push(r),
+                    Err(_) => sink.err_at(&st.name, "could not resolve this state"),
+                }
+            }
             TopLevelDecl::ProcessStmt(p) => {
                 match unsafe { resolve_precedence_for_process(base, p) } {
                     Ok(r) => procs.push(r),
@@ -310,6 +347,12 @@ fn compile_on_this_stack(
                     Err(_) => sink.err_at(&g.name, "could not resolve this graph"),
                 }
             }
+            TopLevelDecl::ImplDecl(im) => {
+                match unsafe { resolve_precedence_for_impl(base, im) } {
+                    Ok(r) => impls.push(r),
+                    Err(_) => sink.err_at(&im.keyword, "could not resolve this impl block"),
+                }
+            }
         }
     }
     if sink.has_errors() {
@@ -318,11 +361,23 @@ fn compile_on_this_stack(
 
     if emit == Emit::Ast {
         let mut out = String::new();
+        for c in &consts {
+            out.push_str(&format!("{:#?}\n", c));
+        }
+        for t in &type_aliases {
+            out.push_str(&format!("{:#?}\n", t));
+        }
+        for sa in &static_asserts {
+            out.push_str(&format!("{:#?}\n", sa));
+        }
         for e in &enums {
             out.push_str(&format!("{:#?}\n", e));
         }
         for s in &structs {
             out.push_str(&format!("{:#?}\n", s));
+        }
+        for st in &states {
+            out.push_str(&format!("{:#?}\n", st));
         }
         for f in &funcs {
             out.push_str(&format!("{:#?}\n", f));
@@ -333,11 +388,72 @@ fn compile_on_this_stack(
         for p in &procs {
             out.push_str(&format!("{:#?}\n", p));
         }
+        for g in &graphs {
+            out.push_str(&format!("{:#?}\n", g));
+        }
+        for im in &impls {
+            out.push_str(&format!("{:#?}\n", im));
+        }
         return Ok(out);
     }
 
+    // Pass 1.5: kind-check backtick generic parameters and monomorphize all
+    // reachable generic types, states, functions, processes, sequences, and graphs.
+    let mono_prog = crate::mono::monomorphize(
+        map,
+        crate::mono::ProgramAst {
+            consts,
+            type_aliases,
+            static_asserts,
+            enums,
+            structs,
+            states,
+            funcs,
+            procs,
+            seqs,
+            graphs,
+            externs,
+            impls,
+            state_methods: Vec::new(),
+        },
+        &mut sink,
+    );
+    if sink.has_errors() {
+        return Err(sink.into_diags());
+    }
+
+    // Pass 1.75: flatten `state` containers into registers/memories and
+    // hygienically inline `fun`/`proc` methods on `state` variables.
+    let flat_prog = crate::ir_state::flatten_states(mono_prog, &mut sink);
+    if sink.has_errors() {
+        return Err(sink.into_diags());
+    }
+    let crate::mono::ProgramAst {
+        consts,
+        type_aliases,
+        static_asserts,
+        enums,
+        structs,
+        states: _,
+        funcs,
+        procs,
+        seqs,
+        graphs,
+        externs,
+        impls: _,
+        state_methods: _,
+    } = flat_prog;
+
     // Pass 2: the symbol table.
-    let syms = symbols::build(&enums, &structs, &funcs, &mut sink);
+    let syms = symbols::build_all(
+        &consts,
+        &type_aliases,
+        &static_asserts,
+        &enums,
+        &structs,
+        &funcs,
+        &mut sink,
+    );
     if sink.has_errors() {
         return Err(sink.into_diags());
     }

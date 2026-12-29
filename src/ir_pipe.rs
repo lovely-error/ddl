@@ -222,8 +222,26 @@ struct IssuedRead {
     in_bounds: Option<ValueId>,
 }
 
-/// Declares the memories at the top of a sequence body, and returns how many
-/// statements that took.
+/// Persistent register field flattened from a `state` container at the top of
+/// a `sequence`.
+struct StateRegSpec {
+    name: String,
+    ty: Ty,
+    reset: u128,
+}
+
+struct LiveStateReg {
+    name: String,
+    ty: Ty,
+    slot: usize,
+    held: ValueId,
+    owner: Option<usize>,
+    final_val: Option<ValueId>,
+}
+
+/// Declares the memories and persistent `state` registers at the top of a
+/// sequence body, and returns how many statements that took plus any persistent
+/// state register specs.
 ///
 /// Same place a `process` puts them, and for the same reason: storage is
 /// something the module HAS rather than something a stage does. The rules
@@ -235,8 +253,9 @@ fn declare_memories(
     env: &mut Env,
     map: &crate::diag::SourceMap,
     sink: &mut DiagSink,
-) -> Option<usize> {
+) -> Option<(usize, Vec<StateRegSpec>)> {
     let mut taken = 0;
+    let mut state_regs = Vec::new();
     for stmt in stage0 {
         let decl = match stmt {
             PrecResInnerStmt::VarDecl(d) if d.is_mutable && d.names().len() == 1 => d,
@@ -252,54 +271,139 @@ fn declare_memories(
             },
             None => break,
         };
-        let Ty::Mem { elem, len, kind } = ty else {
-            break;
-        };
         let name = anumspan_to_str(&decl.head_name()).to_string();
         let at = map.span_of(&decl.head_name());
-        if kind == MemKind::BankedRam {
-            sink.push(
-                Diag::error(at, "`#[impl(bkram)]` is not supported yet").with_note(
-                    "banking needs a conflict model; `lutram` and `bram` are available",
-                ),
-            );
-            return None;
-        }
-        // An initialiser resets every element to the same constant, which for
-        // a `bram` is a write to every bit and infers flip-flops rather than a
-        // block RAM -- the same refusal a process makes, for the same measured
-        // reason.
-        let reset = match &decl.assign_val {
-            None => None,
-            Some(e) => {
-                let v = crate::ir::lower_expr_expecting(low, e, Some(&elem), env, sink)?;
-                match low.const_of(v) {
-                    Some(k) => Some(k),
-                    None => {
-                        sink.push(
-                            Diag::error(at, "a memory resets every element to the same constant")
-                                .with_note(
-                                    "write `@zeroed()`, or leave the initialiser off for a memory that powers up undefined",
-                                ),
-                        );
-                        return None;
+        if let Ty::Mem { elem, len, kind } = ty {
+            if kind == MemKind::BankedRam {
+                sink.push(
+                    Diag::error(at, "`#[impl(bkram)]` is not supported yet").with_note(
+                        "banking needs a conflict model; `lutram` and `bram` are available",
+                    ),
+                );
+                return None;
+            }
+            // An initialiser resets every element to the same constant, which for
+            // a `bram` is a write to every bit and infers flip-flops rather than a
+            // block RAM -- the same refusal a process makes, for the same measured
+            // reason.
+            let reset = match &decl.assign_val {
+                None => None,
+                Some(e) => {
+                    let v = crate::ir::lower_expr_expecting(low, e, Some(&elem), env, sink)?;
+                    match low.const_of(v) {
+                        Some(k) => Some(k),
+                        None => {
+                            sink.push(
+                                Diag::error(at, "a memory resets every element to the same constant")
+                                    .with_note(
+                                        "write `@zeroed()`, or leave the initialiser off for a memory that powers up undefined",
+                                    ),
+                            );
+                            return None;
+                        }
                     }
                 }
+            };
+            if kind == MemKind::BlockRam && reset.is_some() {
+                sink.push(
+                    Diag::error(at, format!("`{}` is a block RAM, which cannot be reset", name))
+                        .with_note(
+                            "leave the initialiser off; a block RAM powers up from the bitstream, and resetting one costs a flip-flop per bit",
+                        ),
+                );
+                return None;
             }
-        };
-        if kind == MemKind::BlockRam && reset.is_some() {
-            sink.push(
-                Diag::error(at, format!("`{}` is a block RAM, which cannot be reset", name))
-                    .with_note(
-                        "leave the initialiser off; a block RAM powers up from the bitstream, and resetting one costs a flip-flop per bit",
-                    ),
-            );
-            return None;
+            low.declare_memory(name, *elem, len, kind, reset, env);
+            taken += 1;
+            continue;
         }
-        low.declare_memory(name, *elem, len, kind, reset, env);
-        taken += 1;
+        if decl.is_persistent {
+            let reset = match &decl.assign_val {
+                None => 0,
+                Some(e) => {
+                    let v = crate::ir::lower_expr_expecting(low, e, Some(&ty), env, sink)?;
+                    match low.const_of(v) {
+                        Some(k) => k,
+                        None => {
+                            sink.err_span(at, "a `state` register field must reset to a constant");
+                            return None;
+                        }
+                    }
+                }
+            };
+            state_regs.push(StateRegSpec { name, ty, reset });
+            taken += 1;
+            continue;
+        }
+        break;
     }
-    Some(taken)
+    Some((taken, state_regs))
+}
+
+/// Collects every variable name written by `stmt` (via direct assignment,
+/// field/element splice, or an `inout` function argument), used to enforce
+/// single-stage ownership of persistent `state` registers in a `sequence`.
+fn state_reg_writes_of(
+    stmt: &PrecResInnerStmt,
+    syms: &crate::symbols::Symbols,
+    out: &mut HashSet<String>,
+) {
+    fn check_call_inouts(
+        base: &PrecResExpr,
+        args: &[PrecResExpr],
+        syms: &crate::symbols::Symbols,
+        out: &mut HashSet<String>,
+    ) {
+        if let PrecResExpr::Ref(callee) = base
+            && let Some(sig) = syms.funcs.get(anumspan_to_str(callee))
+        {
+            for (ix, (_, dir, _)) in sig.inputs().enumerate() {
+                if *dir == crate::symbols::ParamDir::InOut
+                    && let Some(arg) = args.get(ix)
+                    && let Some(path) = crate::ir::lvalue_path(arg)
+                {
+                    out.insert(anumspan_to_str(&path.base).to_string());
+                }
+            }
+        }
+    }
+    fn in_expr(e: &PrecResExpr, syms: &crate::symbols::Symbols, out: &mut HashSet<String>) {
+        if let PrecResExpr::StmtBlock(b) = e {
+            for c in &b.components {
+                state_reg_writes_of(c, syms, out);
+            }
+        }
+    }
+    match stmt {
+        PrecResInnerStmt::AssignStmt(a) => {
+            if let Some(path) = crate::ir::lvalue_path(&a.lvalue) {
+                out.insert(anumspan_to_str(&path.base).to_string());
+            }
+            if let PrecResExpr::Call { base, args } = &a.rvalue {
+                check_call_inouts(base, args, syms, out);
+            }
+        }
+        PrecResInnerStmt::CallStmt(c) => check_call_inouts(&c.base, &c.args, syms, out),
+        PrecResInnerStmt::VarDecl(d) => {
+            if let Some(PrecResExpr::Call { base, args }) = &d.assign_val {
+                check_call_inouts(base, args, syms, out);
+            }
+        }
+        PrecResInnerStmt::IfThenElse(i) => {
+            in_expr(&i.then_case, syms, out);
+            if let Some(e) = &i.else_case {
+                in_expr(e, syms, out);
+            }
+        }
+        PrecResInnerStmt::MatchStmt(m) => {
+            for arm in &m.cases {
+                in_expr(&arm.rhs, syms, out);
+            }
+        }
+        PrecResInnerStmt::Loop(l) => in_expr(&l.repeat_expr, syms, out),
+        PrecResInnerStmt::ForLoop(f) => in_expr(&f.body, syms, out),
+        _ => {}
+    }
 }
 
 /// Registers `v` across one cut, and answers with the register.
@@ -652,11 +756,10 @@ pub fn lower_sequence(
     let mut stages = split_stages(&resolved_body);
     let n = stages.len();
 
-    // Memories first, so the stages below can be checked against what was
-    // declared. A pipeline never writes one, which is what makes it safe to
-    // have here at all.
+    // Memories and persistent `state` registers first, so the stages below can
+    // be checked against what was declared.
     low.in_pipeline = true;
-    let n_mems = declare_memories(&mut low, &stages[0], &mut env, map, sink)?;
+    let (n_mems, state_reg_specs) = declare_memories(&mut low, &stages[0], &mut env, map, sink)?;
     stages[0].drain(..n_mems);
 
     // Which memories answer a cycle late. A `lutram` does not -- its read is
@@ -1010,6 +1113,55 @@ pub fn lower_sequence(
         mem_owner[ix] = touching.first().copied();
     }
 
+    let mut state_reg_resets: HashMap<usize, u128> = HashMap::new();
+    let mut state_regs: Vec<LiveStateReg> = Vec::with_capacity(state_reg_specs.len());
+    if !state_reg_specs.is_empty() {
+        let mut sr_written_in: Vec<HashSet<String>> = vec![HashSet::new(); n];
+        for (k, stage) in plain.iter().enumerate() {
+            for stmt in stage {
+                state_reg_writes_of(stmt, syms, &mut sr_written_in[k]);
+            }
+        }
+        for spec in state_reg_specs {
+            let touching: Vec<usize> = (0..n)
+                .filter(|k| rds[*k].contains(&spec.name) || sr_written_in[*k].contains(&spec.name))
+                .collect();
+            let is_written = (0..n).any(|k| sr_written_in[k].contains(&spec.name));
+            if is_written && touching.len() > 1 {
+                let stages_list: Vec<String> =
+                    touching.iter().map(|k| format!("stage {}", k)).collect();
+                sink.push(
+                    Diag::error(
+                        map.span_of(&decl.name),
+                        format!(
+                            "`{}` is mutable `state` storage, and is touched in {}",
+                            spec.name,
+                            stages_list.join(" and ")
+                        ),
+                    )
+                    .with_note(
+                        "every stage of a pipeline is live at once holding a different item; put every read and write of mutable `state` storage in one stage",
+                    ),
+                );
+                return None;
+            }
+            let slot = next_slot;
+            next_slot += 1;
+            let held = low.emit(spec.ty.clone(), Op::RegRead(slot as u32));
+            low.name_value_safe(held, spec.name.clone());
+            state_reg_resets.insert(slot, spec.reset);
+            env.insert(spec.name.clone(), Binding::variable(held, spec.ty.clone()));
+            state_regs.push(LiveStateReg {
+                name: spec.name,
+                ty: spec.ty,
+                slot,
+                held,
+                owner: if is_written { touching.first().copied() } else { None },
+                final_val: None,
+            });
+        }
+    }
+
     // Emitted the first time something asks what stage 0 is holding, and
     // reused after -- including by the output logic below, which is where it
     // was always computed. A sequence with no memory therefore emits it in
@@ -1149,6 +1301,12 @@ pub fn lower_sequence(
         }
         if low.asserts.len() != assertion_start {
             stage_asserts.push((k, assertion_start, low.asserts.len()));
+        }
+        for sr in &mut state_regs {
+            if sr.owner == Some(k) {
+                sr.final_val = env.get(&sr.name).and_then(|b| b.value);
+                env.insert(sr.name.clone(), Binding::variable(sr.held, sr.ty.clone()));
+            }
         }
         // What this stage offered, and then cleared so the next stage's answer
         // is its own. Without the reset a send in stage 0 would read as a send
@@ -1372,6 +1530,22 @@ pub fn lower_sequence(
     // what the environment holds for them is still what that stage left.
     for (k, shift) in shift_at.iter().enumerate() {
         gate_writes(&mut low, k, &mem_owner, &mut env, *shift, &mut offered, &mut head, valid_base);
+    }
+    // Persistent `state` registers update only when their owning stage is live
+    // and moving (identical to written memory ports).
+    for sr in &state_regs {
+        let next = match (sr.owner, sr.final_val) {
+            (Some(k), Some(v)) if v != sr.held => {
+                let live = stage_live(&mut low, k, &mut offered, &mut head, valid_base);
+                let en = moving(&mut low, live, shift_at[k]);
+                low.emit(
+                    sr.ty.clone(),
+                    Op::Mux { cond: en, then_val: v, else_val: sr.held },
+                )
+            }
+            _ => sr.held,
+        };
+        pending.push((sr.slot, sr.name.clone(), sr.ty.clone(), next));
     }
     // Everything that crossed a cut loads when the stage above it moves: the
     // cut can also open under a stage that is held, and then what it takes is
@@ -1605,8 +1779,9 @@ pub fn lower_sequence(
     // Slots were handed out assuming validity bits come first, so the pipeline
     // registers must follow in the order they were allocated.
     pending.sort_by_key(|(slot, _, _, _)| *slot);
-    for (_, name, ty, next) in pending {
-        regs.push(Reg { name, ty, reset: 0, next });
+    for (slot, name, ty, next) in pending {
+        let reset = state_reg_resets.get(&slot).copied().unwrap_or(0);
+        regs.push(Reg { name, ty, reset, next });
     }
 
     // A `port out` would be driven from the stage that sent to it, on
