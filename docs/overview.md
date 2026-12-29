@@ -14,6 +14,7 @@ This document provides a comprehensive technical reference for the Dataflow Desc
   - [Structural Composition (`graph`)](#structural-composition-graph)
   - [External Modules (`extern`)](#external-modules-extern)
   - [Bare Signals (`wire`)](#bare-signals-wire)
+  - [Generics, `impl` Methods, and Stateful Containers (`state`)](#generics-impl-methods-and-stateful-containers-state)
 - [Channels and Interconnect](#channels-and-interconnect)
   - [Backpressured Buffers (`buffer`)](#backpressured-buffers-buffer)
   - [The Internal Salt Protocol](#the-internal-salt-protocol)
@@ -483,9 +484,13 @@ import "types.ddl"
 import "subsystem/core.ddl"
 ```
 
-- Files are resolved relative to the importing file's directory, followed by paths supplied via `-I` compiler flags.
+- Files are resolved relative to the importing file's directory, followed by paths supplied via `-I` compiler flags, `DDL_STD_PATH`, and (for `std/...` imports) the external `std/` directory.
 - Declarations share a unified global namespace.
 - Circular and diamond imports are automatically deduplicated.
+
+### Generics, `impl` Methods, and Stateful Containers (`state`)
+
+DDL supports compile-time backtick generic parameters (`` `T ``, `` `K ``, `` `N ``) with inferred Type vs. Const kinds across `struct`, `enum`, `state`, `type`, `fun`, `process`, `sequence`, and `graph`; `impl Type<`P1, `P2>` methods (`self` / `inout self`, `fun` / `proc`, associated `const`s); `-> T` return types with early `return`; computed widths (`u<expr>` / `i<expr>`); compile-time intrinsics (`@clog2`, `@bits`, `@width`, `@is_pow2`, `@static_assert`); balanced synthesis intrinsics (`@first_one`, `@last_one`, `@onehot_mux`, `@popcount`); and the external standard library under `std/`. See [**Guide 7: Generics, Stateful Containers, and Standard Data Structures**](guides/7-generics-and-data-structures.md) for the full reference and examples.
 
 ### Formatter and Tooling
 
