@@ -21,14 +21,12 @@ mod common;
 use common::Circuit;
 use ddl::diag::{DiagSink, SourceMap};
 use ddl::ir_adapt::{self, Adapt};
-use ddl::symbols::Symbols;
 use ddl::ty::Ty;
 
 fn adapter(kind: Adapt, width: u32) -> Circuit {
     let map = SourceMap::new("adapt.ddl", "");
-    let syms = Symbols::default();
     let mut sink = DiagSink::new(&map);
-    let m = ir_adapt::build(&map, &syms, kind, &Ty::UInt(width), &mut sink)
+    let m = ir_adapt::build(&map, kind, &Ty::UInt(width), &mut sink)
         .expect("an adapter is built from its shape alone");
     Circuit::from_module(m)
 }

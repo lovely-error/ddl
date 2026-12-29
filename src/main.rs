@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 use std::path::{Path, PathBuf};
 
+use ddl::bitval::DEFAULT_MAX_CONST_STEPS;
 use ddl::diag::{Diag, SourceMap};
 use ddl::driver::{self, Emit};
 use ddl::source;
@@ -79,6 +80,9 @@ OPTIONS:
                     written, which an ASIC memory compiler answers with a real
                     multi-write cell -- an FPGA has none, and infers no RAM at
                     all. Costs the table in flip-flops, so it is a choice.
+    --const-steps <N>
+                    step budget for compile-time constant evaluation (default
+                    10000000). Increase for large lookup-table generators.
 ";
 
 /// Whether two paths name the same file.
@@ -160,6 +164,7 @@ struct BuildArgs {
     emit: Emit,
     lvt_bram: bool,
     export: ddl::ir_export::ExportFlags,
+    max_const_steps: usize,
 }
 
 fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
@@ -170,6 +175,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     let mut emit = Emit::Verilog;
     let mut lvt_bram = false;
     let mut export = ddl::ir_export::ExportFlags::default();
+    let mut max_const_steps = DEFAULT_MAX_CONST_STEPS;
     let mut ix = 0;
     while ix < args.len() {
         match args[ix].as_str() {
@@ -219,6 +225,21 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
                 }
             }
             "--lvt-bram" => lvt_bram = true,
+            "--const-steps" => {
+                ix += 1;
+                match args.get(ix) {
+                    Some(v) => {
+                        let n: usize = v.parse().map_err(|_| {
+                            format!("`{}` is not a valid step count for --const-steps", v)
+                        })?;
+                        if n == 0 {
+                            return Err("--const-steps must be at least 1".to_string());
+                        }
+                        max_const_steps = n;
+                    }
+                    None => return Err("--const-steps needs a positive integer".to_string()),
+                }
+            }
             other if other.starts_with("--emit=") => {
                 emit = match &other["--emit=".len()..] {
                     "v" | "verilog" => Emit::Verilog,
@@ -243,7 +264,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     if inputs.is_empty() {
         return Err("no input file given".to_string());
     }
-    Ok(BuildArgs { inputs, include, output, check_only, emit, lvt_bram, export })
+    Ok(BuildArgs { inputs, include, output, check_only, emit, lvt_bram, export, max_const_steps })
 }
 
 /// Splits `a,b,c` into names, refusing an empty one.
@@ -311,6 +332,7 @@ fn run_build(args: &[String]) -> ExitCode {
             .collect(),
         lvt_bram: args.lvt_bram,
         export: args.export.clone(),
+        max_const_steps: args.max_const_steps,
     };
 
     // `--check` compares against a checked-in generated file, and only the
@@ -504,6 +526,9 @@ fn regenerate_cmd(args: &BuildArgs) -> String {
         cmd.push(' ');
         cmd.push_str(&specs.join(","));
     }
+    if args.max_const_steps != DEFAULT_MAX_CONST_STEPS {
+        cmd.push_str(&format!(" --const-steps {}", args.max_const_steps));
+    }
     cmd
 }
 
@@ -547,7 +572,11 @@ fn run_check(args: &[String]) -> ExitCode {
     // Only what checking can act on. `--lvt-bram` changes how memories lower,
     // so it changes what there is to check; an output path and an export
     // selection are about producing a file, and this produces none.
-    let opts = EmitOptions { lvt_bram: args.lvt_bram, ..EmitOptions::default() };
+    let opts = EmitOptions {
+        lvt_bram: args.lvt_bram,
+        max_const_steps: args.max_const_steps,
+        ..EmitOptions::default()
+    };
     match driver::check(&map, &opts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(diags) => {

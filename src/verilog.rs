@@ -18,6 +18,7 @@
 // The same output is accepted by Questa `vlog -sv`, `gw_sh`, and yosys-slang,
 // so one backend serves simulation, the FPGA build and the ASIC flow.
 
+use crate::bitval::{BitVal, DEFAULT_MAX_CONST_STEPS};
 use crate::ir::{BinOp, CmpOp, Memory, Module, Op, Port, PortDir, UnOp, ValueDef, ValueId};
 use crate::ty::{MemKind, Ty};
 
@@ -45,6 +46,9 @@ pub struct EmitOptions {
     /// ports. Empty means the compilation decides for itself, which it can
     /// do whenever exactly one root survives.
     pub export: crate::ir_export::ExportFlags,
+    /// Step budget for compile-time constant evaluation (overridable via
+    /// `--const-steps <N>`).
+    pub max_const_steps: usize,
 }
 
 impl Default for EmitOptions {
@@ -54,6 +58,7 @@ impl Default for EmitOptions {
             crossings: Vec::new(),
             lvt_bram: false,
             export: crate::ir_export::ExportFlags::default(),
+            max_const_steps: DEFAULT_MAX_CONST_STEPS,
         }
     }
 }
@@ -264,7 +269,7 @@ fn emit_header(out: &mut String, module: &Module) {
                 "//   {} : {} = {}\n",
                 name,
                 ty.display(),
-                render_const(*value, ty)
+                render_const_bits(value, ty)
             ));
         }
         out.push_str("//\n");
@@ -643,7 +648,7 @@ fn emit_case_blocks(
 /// reader a line to chase.
 fn live_write_ports(module: &Module, mem: &Memory) -> Vec<usize> {
     (0..mem.write.len())
-        .filter(|w| !matches!(module.value(mem.write[*w].we).op, Op::Const(0)))
+        .filter(|w| !matches!(&module.value(mem.write[*w].we).op, Op::Const(c) if c.is_zero()))
         .collect()
 }
 
@@ -993,14 +998,14 @@ fn emit_memory_block(
     // genuinely took several ports gets the general form below.
     let one_port = live_writes.len() == 1;
     let mut write_open = false;
-    if let Some(k) = mem.reset {
+    if let Some(k) = &mem.reset {
         out.push_str("    if (!rst_n) begin\n");
         out.push_str(&format!(
             "      for ({ix} = 0; {ix} < {len}; {ix} = {ix} + 1) {nm}[{ix}] <= {val};\n",
             ix = format!("{}_ix", name),
             len = mem.len,
             nm = name,
-            val = render_const(k, &mem.elem)
+            val = render_const_bits(k, &mem.elem)
         ));
         if never_written {
             out.push_str("    end\n");
@@ -1248,7 +1253,7 @@ fn emit_clocked_block(out: &mut String, module: &Module, names: &NameTable, fold
         out.push_str(&format!(
             "      {} <= {};\n",
             sanitize(&reg.name),
-            render_const(reg.reset, &reg.ty)
+            render_const_bits(&reg.reset, &reg.ty)
         ));
     }
     out.push_str("    end else begin\n");
@@ -1304,7 +1309,7 @@ fn render_op(module: &Module, names: &NameTable, fold: &[bool], op: &Op, ty: &Ty
         Op::Port(id) => sanitize(&module.port(*id).name),
         Op::RegRead(ix) => sanitize(&module.regs[*ix as usize].name),
 
-        Op::Const(value) => render_const(*value, ty),
+        Op::Const(value) => render_const_bits(value, ty),
 
         Op::Bin { op, lhs, rhs } => {
             let sym = match op {
@@ -1418,19 +1423,12 @@ fn render_op(module: &Module, names: &NameTable, fold: &[bool], op: &Op, ty: &Ty
     }
 }
 
+fn render_const_bits(value: &BitVal, ty: &Ty) -> String {
+    value.render_verilog(ty)
+}
+
 fn render_const(value: u128, ty: &Ty) -> String {
-    let w = ty.bit_width();
-    if w == 1 {
-        return format!("1'b{}", value & 1);
-    }
-    // Masked to the declared width so a negative-looking constant prints as
-    // the bit pattern it actually is.
-    let masked = if w >= 128 { value } else { value & ((1u128 << w) - 1) };
-    if masked < 10 {
-        format!("{}'d{}", w, masked)
-    } else {
-        format!("{}'h{:X}", w, masked)
-    }
+    BitVal::from_u128(value, ty.bit_width()).render_verilog(ty)
 }
 
 // ---- naming --------------------------------------------------------------

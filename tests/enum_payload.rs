@@ -492,12 +492,20 @@ fn a_bare_tag_sits_above_the_payload_at_every_width_that_fits() {
 }
 
 #[test]
-fn an_enum_too_wide_for_a_constant_is_refused_rather_than_wrapped() {
-    // The same input under both profiles: this used to be a debug panic and a
-    // release miscompile, which is the pair a profile-blind test suite misses.
-    let e = compile_err("enum E\n  A(u128)\n  B\nfun f (o: out E)\n  o = B\n");
-    assert!(e.contains("129 bits wide"), "{}", e);
-    assert!(e.contains("wider than a constant can be"), "{}", e);
+fn wide_payload_enums_emit_exact_arbitrary_width_constants() {
+    // With arbitrary-width `BitVal`, payload enums wider than 128 bits place
+    // their tag above the payload without panicking or wrapping.
+    for (payload, width, tag) in [
+        (128u32, 129u32, "100000000000000000000000000000000"),
+        (256, 257, "10000000000000000000000000000000000000000000000000000000000000000"),
+    ] {
+        let v = compile(&format!(
+            "enum E\n  A(u{})\n  B\nfun f (o: out E)\n  o = B\n",
+            payload
+        ));
+        let want = format!("{}'h{}", width, tag);
+        assert!(v.contains(&want), "payload u{} should emit {}\n{}", payload, want, v);
+    }
 }
 
 #[test]

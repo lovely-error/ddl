@@ -5,19 +5,16 @@
 // it as `panic!("{}", *err as char)` -- the entire user-facing parse error was
 // one character.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::diag::{Diag, DiagSink, Severity, SourceMap, Span};
-use crate::ir::{lower_function, lower_process};
-use crate::lex::{AlphanumSpan, find_tab, parse_top_level, TopLevelDecl};
-use crate::parse::{
-    FunctionDecl, anumspan_to_str, resolve_precedence_for_const, resolve_precedence_for_enum,
-    resolve_precedence_for_function, resolve_precedence_for_graph, resolve_precedence_for_impl,
-    resolve_precedence_for_process, resolve_precedence_for_sequence, resolve_precedence_for_state,
-    resolve_precedence_for_static_assert, resolve_precedence_for_struct,
-    resolve_precedence_for_type_alias,
+use crate::hir::{
+    FunId, HirCallArg, HirExpr, HirExprKind, HirFun, HirLvalue, HirLvalueStep, HirProgram, HirStmt,
 };
-use crate::symbols;
+use crate::ir::{lower_function, lower_process};
+use crate::lex::{find_tab, parse_top_level, TopLevelDecl};
+use crate::sema::SemaDb;
+use crate::sema_kinds::RawProgram;
 use crate::verilog::{EmitOptions, emit_banner, emit_modules};
 
 /// One file's declarations and their source-map context for diagnostics.
@@ -214,20 +211,20 @@ const COMPILER_STACK: usize = 64 * 1024 * 1024;
 fn lowered<T>(
     sink: &mut DiagSink,
     what: &str,
-    name: &AlphanumSpan,
+    name: &str,
+    span: Span,
     lower: impl FnOnce(&mut DiagSink) -> Option<T>,
 ) -> Option<T> {
     let before = sink.error_count();
     let lowered = lower(sink);
     if lowered.is_none() && sink.error_count() == before {
-        let span = sink.span_of(name);
         sink.push(
             Diag::error(
                 span,
                 format!(
                     "internal error: {} `{}` failed to compile without reporting why; this is a bug in the compiler",
                     what,
-                    anumspan_to_str(name)
+                    name
                 ),
             )
             .as_internal(),
@@ -252,254 +249,436 @@ pub fn compile(map: &SourceMap, opts: &EmitOptions, emit: Emit) -> Result<String
     })
 }
 
+/// Lowers every hardware declaration in `map` to IR `Module`s without export
+/// pruning or Verilog emission. Used by behavioral test harnesses.
+pub fn lower_to_modules(
+    map: &SourceMap,
+    opts: &EmitOptions,
+) -> Result<Vec<crate::ir::Module>, Vec<Diag>> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(COMPILER_STACK)
+            .name("ddl-lower".to_string())
+            .spawn_scoped(scope, || lower_to_modules_on_this_stack(map, opts))
+            .expect("a thread for the compiler")
+            .join()
+            .unwrap_or_else(|_| {
+                Err(vec![Diag::internal_error(
+                    "the compiler panicked; this is a bug in the compiler",
+                )])
+            })
+    })
+}
+
+fn expr_has_pow(e: &HirExpr) -> bool {
+    match &e.kind {
+        HirExprKind::Pow { .. } => true,
+        HirExprKind::Bin { lhs, rhs, .. } | HirExprKind::Cmp { lhs, rhs, .. } => {
+            expr_has_pow(lhs) || expr_has_pow(rhs)
+        }
+        HirExprKind::Un { arg, .. }
+        | HirExprKind::Slice { arg, .. }
+        | HirExprKind::Field { base: arg, .. }
+        | HirExprKind::Repeat { arg, .. }
+        | HirExprKind::ZExt { arg, .. }
+        | HirExprKind::SExt { arg, .. }
+        | HirExprKind::Trunc { arg, .. }
+        | HirExprKind::Cast { arg }
+        | HirExprKind::Popcount { mask: arg } => expr_has_pow(arg),
+        HirExprKind::DynSlice { arg, base, .. } => expr_has_pow(arg) || expr_has_pow(base),
+        HirExprKind::ArrayIndex { base, index, .. } => expr_has_pow(base) || expr_has_pow(index),
+        HirExprKind::OneHotMux { mask, array } => expr_has_pow(mask) || expr_has_pow(array),
+        HirExprKind::Concat(ps) => ps.iter().any(expr_has_pow),
+        HirExprKind::Select { cond, then_val, else_val } => {
+            expr_has_pow(cond) || expr_has_pow(then_val) || expr_has_pow(else_val)
+        }
+        HirExprKind::Call { args, .. } | HirExprKind::StateCall { args, .. } => {
+            args.iter().any(expr_has_pow)
+        }
+        HirExprKind::TrySend { value, .. } => expr_has_pow(value),
+        HirExprKind::MemRead { index, .. } => expr_has_pow(index),
+        HirExprKind::Const(_)
+        | HirExprKind::Uninit
+        | HirExprKind::Local(_)
+        | HirExprKind::Reg(_)
+        | HirExprKind::StateField { .. }
+        | HirExprKind::DropPipe { .. } => false,
+    }
+}
+
+fn lvalue_has_pow(lv: &HirLvalue) -> bool {
+    lv.steps.iter().any(|st| match st {
+        HirLvalueStep::DynIndex { index, .. } => expr_has_pow(index),
+        HirLvalueStep::Field { .. } | HirLvalueStep::ConstIndex { .. } => false,
+    })
+}
+
+fn call_arg_has_pow(arg: &HirCallArg) -> bool {
+    match arg {
+        HirCallArg::In(e) => expr_has_pow(e),
+        HirCallArg::InOut { read, target } => expr_has_pow(read) || lvalue_has_pow(target),
+    }
+}
+
+fn stmts_have_pow(stmts: &[HirStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        HirStmt::Bind { init, .. } => expr_has_pow(init),
+        HirStmt::BlockingSend { value, .. } => expr_has_pow(value),
+        HirStmt::PriorityEnc { mask, .. } => expr_has_pow(mask),
+        HirStmt::TryCast { arg, .. } => expr_has_pow(arg),
+        HirStmt::CallMulti { args, assign_dest, .. } => {
+            args.iter().any(call_arg_has_pow)
+                || assign_dest.as_ref().is_some_and(lvalue_has_pow)
+        }
+        HirStmt::StateCallStmt { args, .. } => args.iter().any(call_arg_has_pow),
+        HirStmt::Assign { lvalue, rvalue, .. } => lvalue_has_pow(lvalue) || expr_has_pow(rvalue),
+        HirStmt::EffectExpr { expr, .. } => expr_has_pow(expr),
+        HirStmt::Return { value, .. } => value.as_ref().is_some_and(expr_has_pow),
+        HirStmt::If { cond, then_body, else_body, .. } => {
+            expr_has_pow(cond) || stmts_have_pow(then_body) || stmts_have_pow(else_body)
+        }
+        HirStmt::Match { scrutinee, arms, .. } => {
+            expr_has_pow(scrutinee) || arms.iter().any(|a| stmts_have_pow(&a.body))
+        }
+        HirStmt::For { body, .. } | HirStmt::Loop { body, .. } => stmts_have_pow(body),
+        HirStmt::Assert { cond, .. } => expr_has_pow(cond),
+        HirStmt::BlockingRecv { .. }
+        | HirStmt::TryRecv { .. }
+        | HirStmt::Peek { .. }
+        | HirStmt::Break { .. } => false,
+    })
+}
+
+fn fun_has_pow(f: &HirFun) -> bool {
+    stmts_have_pow(&f.body)
+}
+
+fn collect_calls_in_expr(e: &HirExpr, out: &mut BTreeSet<FunId>) {
+    match &e.kind {
+        HirExprKind::Call { fun, args } => {
+            out.insert(*fun);
+            for a in args {
+                collect_calls_in_expr(a, out);
+            }
+        }
+        HirExprKind::Bin { lhs, rhs, .. }
+        | HirExprKind::Pow { lhs, rhs }
+        | HirExprKind::Cmp { lhs, rhs, .. } => {
+            collect_calls_in_expr(lhs, out);
+            collect_calls_in_expr(rhs, out);
+        }
+        HirExprKind::Un { arg, .. }
+        | HirExprKind::Slice { arg, .. }
+        | HirExprKind::Field { base: arg, .. }
+        | HirExprKind::Repeat { arg, .. }
+        | HirExprKind::ZExt { arg, .. }
+        | HirExprKind::SExt { arg, .. }
+        | HirExprKind::Trunc { arg, .. }
+        | HirExprKind::Cast { arg }
+        | HirExprKind::Popcount { mask: arg } => collect_calls_in_expr(arg, out),
+        HirExprKind::DynSlice { arg, base, .. } => {
+            collect_calls_in_expr(arg, out);
+            collect_calls_in_expr(base, out);
+        }
+        HirExprKind::ArrayIndex { base, index, .. } => {
+            collect_calls_in_expr(base, out);
+            collect_calls_in_expr(index, out);
+        }
+        HirExprKind::OneHotMux { mask, array } => {
+            collect_calls_in_expr(mask, out);
+            collect_calls_in_expr(array, out);
+        }
+        HirExprKind::Concat(ps) => {
+            for p in ps {
+                collect_calls_in_expr(p, out);
+            }
+        }
+        HirExprKind::Select { cond, then_val, else_val } => {
+            collect_calls_in_expr(cond, out);
+            collect_calls_in_expr(then_val, out);
+            collect_calls_in_expr(else_val, out);
+        }
+        HirExprKind::StateCall { args, .. } => {
+            for a in args {
+                collect_calls_in_expr(a, out);
+            }
+        }
+        HirExprKind::TrySend { value, .. } => collect_calls_in_expr(value, out),
+        HirExprKind::MemRead { index, .. } => collect_calls_in_expr(index, out),
+        HirExprKind::Const(_)
+        | HirExprKind::Uninit
+        | HirExprKind::Local(_)
+        | HirExprKind::Reg(_)
+        | HirExprKind::StateField { .. }
+        | HirExprKind::DropPipe { .. } => {}
+    }
+}
+
+fn collect_calls_in_lvalue(lv: &HirLvalue, out: &mut BTreeSet<FunId>) {
+    for st in &lv.steps {
+        if let HirLvalueStep::DynIndex { index, .. } = st {
+            collect_calls_in_expr(index, out);
+        }
+    }
+}
+
+fn collect_calls_in_arg(arg: &HirCallArg, out: &mut BTreeSet<FunId>) {
+    match arg {
+        HirCallArg::In(e) => collect_calls_in_expr(e, out),
+        HirCallArg::InOut { read, target } => {
+            collect_calls_in_expr(read, out);
+            collect_calls_in_lvalue(target, out);
+        }
+    }
+}
+
+fn collect_calls_in_stmts(stmts: &[HirStmt], out: &mut BTreeSet<FunId>) {
+    for s in stmts {
+        match s {
+            HirStmt::Bind { init, .. } => collect_calls_in_expr(init, out),
+            HirStmt::BlockingSend { value, .. } => collect_calls_in_expr(value, out),
+            HirStmt::PriorityEnc { mask, .. } => collect_calls_in_expr(mask, out),
+            HirStmt::TryCast { arg, .. } => collect_calls_in_expr(arg, out),
+            HirStmt::CallMulti { fun, args, assign_dest, .. } => {
+                out.insert(*fun);
+                for a in args {
+                    collect_calls_in_arg(a, out);
+                }
+                if let Some(d) = assign_dest {
+                    collect_calls_in_lvalue(d, out);
+                }
+            }
+            HirStmt::StateCallStmt { args, .. } => {
+                for a in args {
+                    collect_calls_in_arg(a, out);
+                }
+            }
+            HirStmt::Assign { lvalue, rvalue, .. } => {
+                collect_calls_in_lvalue(lvalue, out);
+                collect_calls_in_expr(rvalue, out);
+            }
+            HirStmt::EffectExpr { expr, .. } => collect_calls_in_expr(expr, out),
+            HirStmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    collect_calls_in_expr(v, out);
+                }
+            }
+            HirStmt::If { cond, then_body, else_body, .. } => {
+                collect_calls_in_expr(cond, out);
+                collect_calls_in_stmts(then_body, out);
+                collect_calls_in_stmts(else_body, out);
+            }
+            HirStmt::Match { scrutinee, arms, .. } => {
+                collect_calls_in_expr(scrutinee, out);
+                for a in arms {
+                    collect_calls_in_stmts(&a.body, out);
+                }
+            }
+            HirStmt::For { body, .. } | HirStmt::Loop { body, .. } => {
+                collect_calls_in_stmts(body, out);
+            }
+            HirStmt::Assert { cond, .. } => collect_calls_in_expr(cond, out),
+            HirStmt::BlockingRecv { .. }
+            | HirStmt::TryRecv { .. }
+            | HirStmt::Peek { .. }
+            | HirStmt::Break { .. } => {}
+        }
+    }
+}
+
+/// Computes the set of `FunId`s reachable via runtime calls from processes,
+/// sequences, or non-CTFE-only functions.
+fn runtime_called_funs(prog: &HirProgram, explicit: &HashSet<&str>) -> BTreeSet<FunId> {
+    let mut called = BTreeSet::new();
+    for p in &prog.procs {
+        collect_calls_in_stmts(&p.body, &mut called);
+    }
+    for s in &prog.seqs {
+        for stage in &s.stages {
+            collect_calls_in_stmts(stage, &mut called);
+        }
+    }
+    for f in &prog.funcs {
+        let is_ctfe_only_pow =
+            prog.const_calls.contains(&f.id) && fun_has_pow(f) && !explicit.contains(f.name.as_str());
+        if !is_ctfe_only_pow {
+            collect_calls_in_stmts(&f.body, &mut called);
+        }
+    }
+    // Transitive closure across functions.
+    let mut work: Vec<FunId> = called.iter().copied().collect();
+    while let Some(fid) = work.pop() {
+        let mut next = BTreeSet::new();
+        collect_calls_in_stmts(&prog.funcs[fid.0 as usize].body, &mut next);
+        for callee in next {
+            if called.insert(callee) {
+                work.push(callee);
+            }
+        }
+    }
+    called
+}
+
+fn build_hir_program(
+    map: &SourceMap,
+    opts: &EmitOptions,
+    parsed: &Parsed,
+) -> Result<HirProgram, Vec<Diag>> {
+    let mut sink = DiagSink::new(map);
+    let raw = RawProgram::from_decls(map, &parsed.decls, &mut sink);
+    if sink.has_errors() {
+        return Err(sink.into_diags());
+    }
+    let mut db = SemaDb::new(map, raw, opts.max_const_steps);
+    let Some(hir_prog) = db.check_all() else {
+        return Err(db.sink.into_diags());
+    };
+    if db.sink.has_errors() {
+        return Err(db.sink.into_diags());
+    }
+    let mut sink = db.sink;
+    let flat = crate::hir_state::flatten_program(hir_prog, &mut sink);
+    if sink.has_errors() {
+        return Err(sink.into_diags());
+    }
+    Ok(flat)
+}
+
+fn lower_to_modules_on_this_stack(
+    map: &SourceMap,
+    opts: &EmitOptions,
+) -> Result<Vec<crate::ir::Module>, Vec<Diag>> {
+    let parsed = parse_source(map)?;
+    let prog = build_hir_program(map, opts, &parsed)?;
+    let mut sink = DiagSink::new(map);
+
+    let explicit: HashSet<&str> = opts
+        .export
+        .export
+        .iter()
+        .chain(opts.export.bare.iter())
+        .map(String::as_str)
+        .collect();
+    let rt_calls = runtime_called_funs(&prog, &explicit);
+
+    let mut modules = Vec::new();
+    for func in &prog.funcs {
+        if prog.const_calls.contains(&func.id)
+            && fun_has_pow(func)
+            && !rt_calls.contains(&func.id)
+            && !explicit.contains(func.name.as_str())
+        {
+            continue;
+        }
+        if let Some(m) = lowered(&mut sink, "fun", &func.name, func.span, |sink| {
+            lower_function(map, &prog.funcs, func, sink)
+        }) {
+            modules.push(m);
+        }
+    }
+    for seq in &prog.seqs {
+        if let Some(m) = lowered(&mut sink, "sequence", &seq.name, seq.span, |sink| {
+            crate::ir_pipe::lower_sequence(map, &prog.funcs, seq, sink)
+        }) {
+            modules.push(m);
+        }
+    }
+    for proc in &prog.procs {
+        if let Some(m) = lowered(&mut sink, "process", &proc.name, proc.span, |sink| {
+            lower_process(map, &prog.funcs, proc, sink)
+        }) {
+            modules.push(m);
+        }
+    }
+    if sink.has_errors() {
+        return Err(sink.into_diags());
+    }
+    Ok(modules)
+}
+
 fn compile_on_this_stack(
     map: &SourceMap,
     opts: &EmitOptions,
     emit: Emit,
 ) -> Result<String, Vec<Diag>> {
     let parsed = parse_source(map)?;
-    let base = map.base_ptr();
     let mut sink = DiagSink::new(map);
-
-    // Pass 1: resolve precedence for every declaration.
-    //
-    // Split by kind first, because the symbol table has to exist before any
-    // function body is lowered -- that is what makes declarations mutually
-    // visible regardless of the order they appear in the file.
-    let mut consts = Vec::new();
-    let mut type_aliases = Vec::new();
-    let mut static_asserts = Vec::new();
-    let mut enums = Vec::new();
-    let mut structs = Vec::new();
-    let mut states = Vec::new();
-    let mut funcs = Vec::new();
-    let mut procs = Vec::new();
-    let mut seqs = Vec::new();
-    let mut graphs = Vec::new();
-    let mut externs = Vec::new();
-    let mut impls = Vec::new();
-
-    for decl in &parsed.decls {
-        match decl {
-            TopLevelDecl::ConstDecl(c) => {
-                match unsafe { resolve_precedence_for_const(base, c) } {
-                    Ok(r) => consts.push(r),
-                    Err(_) => sink.err_at(&c.name, "could not resolve this const"),
-                }
-            }
-            TopLevelDecl::TypeAliasDecl(t) => {
-                match unsafe { resolve_precedence_for_type_alias(base, t) } {
-                    Ok(r) => type_aliases.push(r),
-                    Err(_) => sink.err_at(&t.name, "could not resolve this type alias"),
-                }
-            }
-            TopLevelDecl::StaticAssert(sa) => {
-                match unsafe { resolve_precedence_for_static_assert(base, sa) } {
-                    Ok(r) => static_asserts.push(r),
-                    Err(_) => sink.err_at(&sa.anchor, "could not resolve this `@static_assert`"),
-                }
-            }
-            TopLevelDecl::FunctionStmt(f) => {
-                match unsafe { resolve_precedence_for_function(base, f) } {
-                    Ok(r) => funcs.push(r),
-                    Err(_) => sink.err_at(&f.name, "could not resolve this function"),
-                }
-            }
-            TopLevelDecl::EnumDecl(e) => {
-                match unsafe { resolve_precedence_for_enum(base, e) } {
-                    Ok(r) => enums.push(r),
-                    Err(_) => sink.err_at(&e.name, "could not resolve this enum"),
-                }
-            }
-            TopLevelDecl::ExternDecl(e) => {
-                match unsafe { crate::parse::resolve_precedence_for_extern(base, e) } {
-                    Ok(r) => externs.push(r),
-                    Err(_) => sink.err_at(&e.name, "could not resolve this extern"),
-                }
-            }
-            TopLevelDecl::StructDecl(st) => {
-                match unsafe { resolve_precedence_for_struct(base, st) } {
-                    Ok(r) => structs.push(r),
-                    Err(_) => sink.err_at(&st.name, "could not resolve this struct"),
-                }
-            }
-            TopLevelDecl::StateDecl(st) => {
-                match unsafe { resolve_precedence_for_state(base, st) } {
-                    Ok(r) => states.push(r),
-                    Err(_) => sink.err_at(&st.name, "could not resolve this state"),
-                }
-            }
-            TopLevelDecl::ProcessStmt(p) => {
-                match unsafe { resolve_precedence_for_process(base, p) } {
-                    Ok(r) => procs.push(r),
-                    Err(_) => sink.err_at(&p.name, "could not resolve this process"),
-                }
-            }
-            TopLevelDecl::SequenceDecl(sq) => {
-                match unsafe { resolve_precedence_for_sequence(base, sq) } {
-                    Ok(r) => seqs.push(r),
-                    Err(_) => sink.err_at(&sq.name, "could not resolve this sequence"),
-                }
-            }
-            TopLevelDecl::GraphDecl(g) => {
-                match unsafe { resolve_precedence_for_graph(base, g) } {
-                    Ok(r) => graphs.push(r),
-                    Err(_) => sink.err_at(&g.name, "could not resolve this graph"),
-                }
-            }
-            TopLevelDecl::ImplDecl(im) => {
-                match unsafe { resolve_precedence_for_impl(base, im) } {
-                    Ok(r) => impls.push(r),
-                    Err(_) => sink.err_at(&im.keyword, "could not resolve this impl block"),
-                }
-            }
-        }
-    }
+    let raw = RawProgram::from_decls(map, &parsed.decls, &mut sink);
     if sink.has_errors() {
         return Err(sink.into_diags());
     }
 
     if emit == Emit::Ast {
         let mut out = String::new();
-        for c in &consts {
+        for c in &raw.consts {
             out.push_str(&format!("{:#?}\n", c));
         }
-        for t in &type_aliases {
+        for t in &raw.type_aliases {
             out.push_str(&format!("{:#?}\n", t));
         }
-        for sa in &static_asserts {
+        for sa in &raw.static_asserts {
             out.push_str(&format!("{:#?}\n", sa));
         }
-        for e in &enums {
+        for e in &raw.enums {
             out.push_str(&format!("{:#?}\n", e));
         }
-        for s in &structs {
+        for s in &raw.structs {
             out.push_str(&format!("{:#?}\n", s));
         }
-        for st in &states {
+        for st in &raw.states {
             out.push_str(&format!("{:#?}\n", st));
         }
-        for f in &funcs {
+        for f in &raw.funcs {
             out.push_str(&format!("{:#?}\n", f));
         }
-        for s in &seqs {
+        for s in &raw.seqs {
             out.push_str(&format!("{:#?}\n", s));
         }
-        for p in &procs {
+        for p in &raw.procs {
             out.push_str(&format!("{:#?}\n", p));
         }
-        for g in &graphs {
+        for g in &raw.graphs {
             out.push_str(&format!("{:#?}\n", g));
         }
-        for im in &impls {
+        for im in &raw.impls {
             out.push_str(&format!("{:#?}\n", im));
         }
         return Ok(out);
     }
 
-    // Pass 1.5: kind-check backtick generic parameters and monomorphize all
-    // reachable generic types, states, functions, processes, sequences, and graphs.
-    let mono_prog = crate::mono::monomorphize(
-        map,
-        crate::mono::ProgramAst {
-            consts,
-            type_aliases,
-            static_asserts,
-            enums,
-            structs,
-            states,
-            funcs,
-            procs,
-            seqs,
-            graphs,
-            externs,
-            impls,
-            state_methods: Vec::new(),
-        },
-        &mut sink,
-    );
-    if sink.has_errors() {
-        return Err(sink.into_diags());
+    // Pass 2: demand-driven monomorphization, typechecking, and CTFE.
+    let mut db = SemaDb::new(map, raw, opts.max_const_steps);
+    let Some(hir_prog) = db.check_all() else {
+        return Err(db.sink.into_diags());
+    };
+    if db.sink.has_errors() {
+        return Err(db.sink.into_diags());
     }
+    let mut sink = db.sink;
 
-    // Pass 1.75: flatten `state` containers into registers/memories and
+    // Pass 2.5: flatten `state` containers into registers/memories and
     // hygienically inline `fun`/`proc` methods on `state` variables.
-    let flat_prog = crate::ir_state::flatten_states(mono_prog, &mut sink);
-    if sink.has_errors() {
-        return Err(sink.into_diags());
-    }
-    let crate::mono::ProgramAst {
-        consts,
-        type_aliases,
-        static_asserts,
-        enums,
-        structs,
-        states: _,
-        funcs,
-        procs,
-        seqs,
-        graphs,
-        externs,
-        impls: _,
-        state_methods: _,
-    } = flat_prog;
-
-    // Pass 2: the symbol table.
-    let syms = symbols::build_all(
-        &consts,
-        &type_aliases,
-        &static_asserts,
-        &enums,
-        &structs,
-        &funcs,
-        &mut sink,
-    );
+    let prog = crate::hir_state::flatten_program(hir_prog, &mut sink);
     if sink.has_errors() {
         return Err(sink.into_diags());
     }
 
-    // Pass 3: lower and emit. Bodies are indexed by name so a call can be
-    // inlined without searching.
-    let mut module_origins = std::collections::HashSet::new();
-    for name in funcs
+    // Pass 3: lower Typed HIR to hardware IR and emit.
+    let explicit: HashSet<&str> = opts
+        .export
+        .export
         .iter()
-        .map(|d| &d.name)
-        .chain(seqs.iter().map(|d| &d.name))
-        .chain(procs.iter().map(|d| &d.name))
-        .chain(graphs.iter().map(|d| &d.name))
-        .chain(externs.iter().map(|d| &d.name))
-    {
-        if !module_origins.insert(anumspan_to_str(name)) {
-            sink.err_at(
-                name,
-                format!(
-                    "module `{}` is declared more than once",
-                    anumspan_to_str(name)
-                ),
-            );
-        }
-    }
-    if sink.has_errors() {
-        return Err(sink.into_diags());
-    }
-    let bodies: HashMap<String, &FunctionDecl> = funcs
-        .iter()
-        .map(|f| (anumspan_to_str(&f.name).to_string(), f))
+        .chain(opts.export.bare.iter())
+        .map(String::as_str)
         .collect();
+    let rt_calls = runtime_called_funs(&prog, &explicit);
 
     let dumping_ir = emit == Emit::Ir;
     let drawing = emit == Emit::Dot;
     let mut out = if dumping_ir || drawing { String::new() } else { emit_banner(opts) };
     let mut emitted = 0usize;
-    // `--emit=dot` needs every module at once -- a graph's picture is drawn
-    // from what it instantiates -- so they are collected rather than rendered
-    // one at a time.
     let mut drawn: Vec<crate::ir::Module> = Vec::new();
-    // Collected across graphs and again across export wrappers: one module per
-    // shape, however many boundaries ask for it.
     let mut adapts: Vec<crate::ir_adapt::AdaptUse> = Vec::new();
-    // Crossings, collected the same way and for the same reason: one module per
-    // shape, however many boundaries ask for it.
     let mut cdcs: Vec<crate::ir_cdc_lib::CdcUse> = Vec::new();
     let mut render = |out: &mut String, module: &crate::ir::Module| {
         if drawing || !dumping_ir {
@@ -509,124 +688,98 @@ fn compile_on_this_stack(
         out.push('\n');
         out.push_str(&crate::ir::render_module(module));
     };
-    for func in &funcs {
-        if let Some(module) = lowered(&mut sink, "fun", &func.name, |sink| {
-            lower_function(map, &syms, &bodies, func, sink)
+
+    for func in &prog.funcs {
+        if prog.const_calls.contains(&func.id)
+            && fun_has_pow(func)
+            && !rt_calls.contains(&func.id)
+            && !explicit.contains(func.name.as_str())
+        {
+            continue;
+        }
+        if let Some(module) = lowered(&mut sink, "fun", &func.name, func.span, |sink| {
+            lower_function(map, &prog.funcs, func, sink)
         }) {
             render(&mut out, &module);
             emitted += 1;
         }
     }
-    for seq in &seqs {
-        if let Some(module) = lowered(&mut sink, "sequence", &seq.name, |sink| {
-            crate::ir_pipe::lower_sequence(map, &syms, &bodies, seq, sink)
+    for seq in &prog.seqs {
+        if let Some(module) = lowered(&mut sink, "sequence", &seq.name, seq.span, |sink| {
+            crate::ir_pipe::lower_sequence(map, &prog.funcs, seq, sink)
         }) {
             render(&mut out, &module);
             emitted += 1;
         }
     }
-    for proc in &procs {
-        if let Some(module) = lowered(&mut sink, "process", &proc.name, |sink| {
-            lower_process(map, &syms, &bodies, proc, sink)
+    for proc in &prog.procs {
+        if let Some(module) = lowered(&mut sink, "process", &proc.name, proc.span, |sink| {
+            lower_process(map, &prog.funcs, proc, sink)
         }) {
             render(&mut out, &module);
             emitted += 1;
         }
     }
 
-    // Graphs last, and after their contents: a graph is the only declaration
-    // that emits an instantiation, so everything it names has to have been
-    // emitted above it for the file to be readable top to bottom.
-    // Built whether or not the file has a graph. A signature is what a graph
-    // connects to AND what the export pass reads a boundary off, and an
-    // `extern` that is never instantiated is still worth checking -- before
-    // this was hoisted, a malformed one in a graph-less file was silently
-    // accepted.
     let mut sigs: std::collections::BTreeMap<String, crate::ir_graph::BlockSig> =
         std::collections::BTreeMap::new();
-    {
-        // An `extern` contributes a signature and no module. That is the whole
-        // of the feature: a graph can instantiate something DDL did not
-        // compile, and the connections are still checked, because what a graph
-        // can see of anything it instantiates is its pipe interface and
-        // nothing else.
-        for ext in &externs {
-            let name = anumspan_to_str(&ext.name).to_string();
-            crate::ir_graph::check_extern(map, ext, &syms, &mut sink);
-            sigs.insert(
-                name.clone(),
-                crate::ir_graph::signature_of(&name, "extern", &ext.args, &syms),
-            );
-        }
-        for seq in &seqs {
-            let name = anumspan_to_str(&seq.name).to_string();
-            sigs.insert(name.clone(), crate::ir_graph::signature_of(&name, "sequence", &seq.args, &syms));
-        }
-        for proc in &procs {
-            let name = anumspan_to_str(&proc.name).to_string();
-            sigs.insert(name.clone(), crate::ir_graph::signature_of(&name, "process", &proc.args, &syms));
-        }
-        for graph in &graphs {
-            let name = anumspan_to_str(&graph.name).to_string();
-            sigs.insert(name.clone(), crate::ir_graph::signature_of(&name, "graph", &graph.args, &syms));
-        }
+    for ext in &prog.externs {
+        sigs.insert(ext.name.clone(), crate::ir_graph::signature_of_extern(ext));
+    }
+    for seq in &prog.seqs {
+        sigs.insert(seq.name.clone(), crate::ir_graph::signature_of_seq(seq));
+    }
+    for proc in &prog.procs {
+        sigs.insert(proc.name.clone(), crate::ir_graph::signature_of_proc(proc));
+    }
+    for graph in &prog.graphs {
+        sigs.insert(graph.name.clone(), crate::ir_graph::signature_of_graph(graph));
     }
 
-    if !graphs.is_empty() {
-        // Before any of them is lowered: a cycle is a property of the set, and
-        // lowering one declaration can only see the one declaration.
-        crate::ir_graph::check_graph_cycles(map, &graphs, &mut sink);
+    if !prog.graphs.is_empty() {
+        crate::ir_graph::check_graph_cycles(&prog.graphs, &mut sink);
         if sink.has_errors() {
             return Err(sink.into_diags());
         }
-        // And after that gate, because it reads sequence bodies for the pipes
-        // they block on: a body too malformed to lower has already been
-        // reported, and a second complaint derived from it would be noise.
-        let heads: std::collections::BTreeMap<String, crate::ir_pipe::HeadInputs> = seqs
+        let heads: std::collections::BTreeMap<String, crate::ir_pipe::HeadInputs> = prog
+            .seqs
             .iter()
-            .map(|seq| {
-                (
-                    anumspan_to_str(&seq.name).to_string(),
-                    crate::ir_pipe::head_inputs_of(seq),
-                )
-            })
+            .map(|seq| (seq.name.clone(), crate::ir_pipe::head_inputs_of(seq)))
             .collect();
-        crate::ir_graph::check_pipe_deadlock(map, &sigs, &heads, &graphs, &mut sink);
+        crate::ir_graph::check_pipe_deadlock(&sigs, &heads, &prog.graphs, &mut sink);
         if sink.has_errors() {
             return Err(sink.into_diags());
         }
-        // Combinators first, in the file: a graph instantiates them, and the
-        // rule for this file is that everything a graph names has been emitted
-        // above it so the whole thing reads top to bottom.
         let mut combs: Vec<crate::ir_graph::CombUse> = Vec::new();
-        let mut lowered = Vec::new();
-        for graph in &graphs {
-            if let Some(module) =
-                crate::ir_graph::lower_graph(
-                    map, &syms, &sigs, graph, &mut combs, &mut adapts,
-                    &opts.export, &mut cdcs, &mut sink,
-                )
-            {
-                lowered.push(module);
+        let mut lowered_graphs = Vec::new();
+        for graph in &prog.graphs {
+            if let Some(module) = crate::ir_graph::lower_graph(
+                &sigs,
+                graph,
+                &mut combs,
+                &mut adapts,
+                &opts.export,
+                &mut cdcs,
+                &mut sink,
+            ) {
+                lowered_graphs.push(module);
             }
         }
         for use_ in &adapts {
-            if let Some(module) =
-                crate::ir_adapt::build(map, &syms, use_.kind, &use_.ty, &mut sink)
-            {
+            if let Some(module) = crate::ir_adapt::build(map, use_.kind, &use_.ty, &mut sink) {
                 render(&mut out, &module);
                 emitted += 1;
             }
         }
         for use_ in &combs {
             if let Some(module) =
-                crate::ir_comb::build(map, &syms, use_.kind, use_.fan, &use_.ty, &mut sink)
+                crate::ir_comb::build(map, use_.kind, use_.fan, &use_.ty, &mut sink)
             {
                 render(&mut out, &module);
                 emitted += 1;
             }
         }
-        for module in &lowered {
+        for module in &lowered_graphs {
             render(&mut out, module);
             emitted += 1;
         }
@@ -638,9 +791,6 @@ fn compile_on_this_stack(
     if drawing {
         return Ok(crate::dot::render(&drawn));
     }
-    // Everything above has run: every declaration is lowered and every
-    // diagnostic it had is in the sink. What is left below is choosing and
-    // rendering an artifact, which checking has no opinion about.
     if emit == Emit::Check {
         return if sink.has_errors() { Err(sink.into_diags()) } else { Ok(String::new()) };
     }
@@ -650,29 +800,43 @@ fn compile_on_this_stack(
         )]);
     }
     if !dumping_ir {
-        // Which module is this invocation FOR? Only the declarations the
-        // author named can answer: an `import` supplies dependencies, and one
-        // of those being unused does not make it the deliverable.
-        let mut candidates: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::new();
-        for name in funcs
-            .iter()
-            .map(|d| &d.name)
-            .chain(seqs.iter().map(|d| &d.name))
-            .chain(procs.iter().map(|d| &d.name))
-            .chain(graphs.iter().map(|d| &d.name))
-        {
-            if map.is_root_at(map.span_of(name).lo) {
-                candidates.insert(anumspan_to_str(name).to_string());
+        // Root-file concrete top-level declarations are export candidates.
+        // Concrete `impl` methods (`!f.is_root_decl`) are checked eagerly in
+        // Tier A without ever becoming export roots.
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
+        let mut const_helper_candidates: BTreeSet<String> = BTreeSet::new();
+        for f in &prog.funcs {
+            if f.is_root_decl && map.is_root_at(f.span.lo) {
+                if prog.const_calls.contains(&f.id) && !rt_calls.contains(&f.id) {
+                    const_helper_candidates.insert(f.name.clone());
+                } else {
+                    candidates.insert(f.name.clone());
+                }
             }
+        }
+        for s in &prog.seqs {
+            if map.is_root_at(s.span.lo) {
+                candidates.insert(s.name.clone());
+            }
+        }
+        for p in &prog.procs {
+            if map.is_root_at(p.span.lo) {
+                candidates.insert(p.name.clone());
+            }
+        }
+        for g in &prog.graphs {
+            if map.is_root_at(g.span.lo) {
+                candidates.insert(g.name.clone());
+            }
+        }
+        // Only fall back to CTFE-only helper funs if no other root candidate exists.
+        if candidates.is_empty() {
+            candidates = const_helper_candidates;
         }
 
         let exports = crate::ir_export::resolve(&drawn, &candidates, &opts.export)
             .map_err(|d| vec![d])?;
 
-        // The file is the targets and what they use. A module that has nothing
-        // to do with what was asked for is one a synthesizer would elaborate
-        // and a reader would have to account for.
         crate::ir_export::validate_crossings(&opts.export, &exports, &sigs)
             .map_err(|d| vec![d])?;
 
@@ -684,22 +848,8 @@ fn compile_on_this_stack(
             drawn, &exports.wrap, &sigs, &mut adapts, &opts.export, &mut cdcs,
         );
 
-        // Wrapping asks for adapters of its own, and they have to appear
-        // above the wrapper that names them.
-        let have: std::collections::BTreeSet<String> =
-            drawn.iter().map(|m| m.name.clone()).collect();
-        // `adapts` collected a use for every pipe of every `extern` in the
-        // whole compilation, and the retain above has just thrown some of
-        // those graphs away. Rebuilding the list wholesale put their adapters
-        // back: `--export wanted` emitted `ddl_salt_to_wport_7` for an extern
-        // only an unexported graph ever named, with no instantiation anywhere
-        // in the file. Nothing catches that downstream either -- an
-        // unreferenced module is Verilator's MULTITOP, and examples/lint.vlt
-        // waives it for a reason of its own.
-        //
-        // So an adapter is built when something KEPT asks for it, which after
-        // wrapping is exactly the instances the surviving modules name.
-        let referenced: std::collections::BTreeSet<&str> = drawn
+        let have: BTreeSet<String> = drawn.iter().map(|m| m.name.clone()).collect();
+        let referenced: BTreeSet<&str> = drawn
             .iter()
             .flat_map(|m| m.instances.iter().map(|i| i.module.as_str()))
             .collect();
@@ -709,9 +859,7 @@ fn compile_on_this_stack(
             if have.contains(&name) || !referenced.contains(name.as_str()) {
                 continue;
             }
-            if let Some(module) =
-                crate::ir_adapt::build(map, &syms, use_.kind, &use_.ty, &mut sink)
-            {
+            if let Some(module) = crate::ir_adapt::build(map, use_.kind, &use_.ty, &mut sink) {
                 fresh.push(module);
             }
         }
@@ -725,13 +873,6 @@ fn compile_on_this_stack(
         out.push('\n');
         out.push_str(&verilog);
 
-        // The crossing is EMITTED, not lowered. `emit_modules` has already
-        // reserved these names as external -- a module an instance mentions and
-        // the IR does not define -- so all that is left is to append the source.
-        //
-        // The two library files go out VERBATIM, because the bytes reviewed and
-        // measured on hardware are the bytes that should ship; only the thin
-        // per-shape shells are generated. See src/ir_cdc_lib.rs.
         if !cdcs.is_empty() {
             out.push('\n');
             out.push_str(crate::ir_cdc_lib::CDC_FIFO_V);

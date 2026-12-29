@@ -34,35 +34,35 @@ module serve (
   wire [1:0] v_req_e_tag = r[17:16];
   wire [15:0] v_a = r[15:0];
   wire [7:0] v_d = r[15:8];
-  reg [7:0] w_12;
-  reg w_13;
-  reg [7:0] w_14;
+  reg [7:0] w_11;
+  reg w_12;
+  reg [7:0] w_13;
 
   always @* begin
     case (v_req_e_tag)
-      2'd1: w_12 = v_a[15:8];
-      default: w_12 = 8'd0;
+      2'd1: w_11 = v_a[15:8];
+      default: w_11 = 8'd0;
     endcase
   end
 
   always @* begin
     case (v_req_e_tag)
-      2'd0: w_13 = 1'b0;
-      2'd1: w_13 = 1'b0;
-      2'd2: w_13 = 1'b1;
-      default: w_13 = 1'b0;
+      2'd0: w_12 = 1'b0;
+      2'd1: w_12 = 1'b0;
+      2'd2: w_12 = 1'b1;
+      default: w_12 = 1'b0;
     endcase
   end
 
   always @* begin
     case (v_req_e_tag)
-      2'd2: w_14 = v_d;
-      default: w_14 = 8'd0;
+      2'd2: w_13 = v_d;
+      default: w_13 = 8'd0;
     endcase
   end
 
-  assign is_store = w_13;
-  assign page = w_12;
-  assign data = w_14;
+  assign is_store = w_12;
+  assign page = w_11;
+  assign data = w_13;
 
 endmodule

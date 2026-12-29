@@ -6,128 +6,19 @@
 //! than the program: an adapter has no declaration to compile from.
 #![allow(dead_code)]
 
-use ddl::diag::{DiagSink, SourceMap};
+use ddl::diag::SourceMap;
 use ddl::ir::{self, BinOp, CmpOp, Module, Op, UnOp};
-use ddl::lex::TopLevelDecl;
-use ddl::parse::*;
+use ddl::verilog::EmitOptions;
 use std::collections::HashMap;
 
 pub mod salt;
 
 pub fn modules(src: &str) -> Vec<Module> {
     let map = SourceMap::new("regression.ddl", src);
-    let parsed = ddl::driver::parse_source(&map).unwrap();
-    let mut sink = DiagSink::new(&map);
-    let (mut cs, mut ts, mut sas) = (vec![], vec![], vec![]);
-    let (mut es, mut ss, mut sts, mut fs, mut ps) = (vec![], vec![], vec![], vec![], vec![]);
-    let mut sequences = vec![];
-    let mut graphs = vec![];
-    let mut externs = vec![];
-    let mut impls = vec![];
-    for d in &parsed.decls {
-        // All ASTs borrow map until lowering finishes.
-        unsafe {
-            match d {
-                TopLevelDecl::ConstDecl(c) => {
-                    cs.push(resolve_precedence_for_const(map.base_ptr(), c).unwrap())
-                }
-                TopLevelDecl::TypeAliasDecl(t) => {
-                    ts.push(resolve_precedence_for_type_alias(map.base_ptr(), t).unwrap())
-                }
-                TopLevelDecl::StaticAssert(sa) => {
-                    sas.push(resolve_precedence_for_static_assert(map.base_ptr(), sa).unwrap())
-                }
-                TopLevelDecl::EnumDecl(e) => {
-                    es.push(resolve_precedence_for_enum(map.base_ptr(), e).unwrap())
-                }
-                TopLevelDecl::StructDecl(s) => {
-                    ss.push(resolve_precedence_for_struct(map.base_ptr(), s).unwrap())
-                }
-                TopLevelDecl::StateDecl(st) => {
-                    sts.push(resolve_precedence_for_state(map.base_ptr(), st).unwrap())
-                }
-                TopLevelDecl::FunctionStmt(f) => {
-                    fs.push(resolve_precedence_for_function(map.base_ptr(), f).unwrap())
-                }
-                TopLevelDecl::ProcessStmt(p) => {
-                    ps.push(resolve_precedence_for_process(map.base_ptr(), p).unwrap())
-                }
-                TopLevelDecl::SequenceDecl(s) => {
-                    sequences.push(resolve_precedence_for_sequence(map.base_ptr(), s).unwrap())
-                }
-                TopLevelDecl::GraphDecl(g) => {
-                    graphs.push(resolve_precedence_for_graph(map.base_ptr(), g).unwrap())
-                }
-                TopLevelDecl::ExternDecl(e) => {
-                    externs.push(resolve_precedence_for_extern(map.base_ptr(), e).unwrap())
-                }
-                TopLevelDecl::ImplDecl(im) => {
-                    impls.push(resolve_precedence_for_impl(map.base_ptr(), im).unwrap())
-                }
-            }
-        }
+    match ddl::driver::lower_to_modules(&map, &EmitOptions::default()) {
+        Ok(mods) => mods,
+        Err(diags) => panic!("{}", map.render_all(&diags)),
     }
-    let mono_prog = ddl::mono::monomorphize(
-        &map,
-        ddl::mono::ProgramAst {
-            consts: cs,
-            type_aliases: ts,
-            static_asserts: sas,
-            enums: es,
-            structs: ss,
-            states: sts,
-            funcs: fs,
-            procs: ps,
-            seqs: sequences,
-            graphs,
-            externs,
-            impls,
-            state_methods: vec![],
-        },
-        &mut sink,
-    );
-    let flat_prog = ddl::ir_state::flatten_states(mono_prog, &mut sink);
-    let ddl::mono::ProgramAst {
-        consts: cs,
-        type_aliases: ts,
-        static_asserts: sas,
-        enums: es,
-        structs: ss,
-        funcs: fs,
-        procs: ps,
-        seqs: sequences,
-        ..
-    } = flat_prog;
-    let syms = ddl::symbols::build_all(&cs, &ts, &sas, &es, &ss, &fs, &mut sink);
-    let bodies = fs
-        .iter()
-        .map(|f| (anumspan_to_str(&f.name).to_string(), f))
-        .collect();
-    let mut result = vec![];
-    for f in &fs {
-        if let Some(m) = ir::lower_function(&map, &syms, &bodies, f, &mut sink) {
-            result.push(m);
-        }
-    }
-    for p in &ps {
-        if let Some(m) = ir::lower_process(&map, &syms, &bodies, p, &mut sink) {
-            result.push(m);
-        }
-    }
-    for s in &sequences {
-        if let Some(m) = ddl::ir_pipe::lower_sequence(&map, &syms, &bodies, s, &mut sink) {
-            result.push(m);
-        }
-    }
-    let diags = sink.into_diags();
-    assert!(
-        !diags
-            .iter()
-            .any(|d| d.severity == ddl::diag::Severity::Error),
-        "{}",
-        map.render_all(&diags)
-    );
-    result
 }
 
 /// Low `w` bits set.
@@ -178,8 +69,11 @@ pub struct Circuit {
 impl Circuit {
     pub fn new(src: &str, name: &str) -> Self {
         let m = modules(src).into_iter().find(|m| m.name == name).unwrap();
-        let regs = m.regs.iter().map(|r| r.reset).collect();
-        let memories = m.mems.iter().map(|mem| vec![mem.reset.unwrap_or(0); mem.len as usize]).collect();
+        let regs = m.regs.iter().map(|r| r.reset.to_u128_lossy()).collect();
+        let memories = m.mems.iter().map(|mem| {
+            let init = mem.reset.as_ref().map_or(0, |b| b.to_u128_lossy());
+            vec![init; mem.len as usize]
+        }).collect();
         let read_outputs = m.mems.iter().map(|mem| vec![0; mem.read.len()]).collect();
         Self {
             m,
@@ -201,7 +95,7 @@ impl Circuit {
             let result = match &d.op {
                 Op::Port(p) => *self.inputs.get(&self.m.port(*p).name).unwrap_or(&0),
                 Op::RegRead(i) => self.regs[*i as usize],
-                Op::Const(c) => *c,
+                Op::Const(c) => c.to_u128_lossy(),
                 Op::Bin { op, lhs, rhs } => {
                     let (a, b) = (v(*lhs), v(*rhs));
                     match op {
@@ -359,11 +253,14 @@ impl Circuit {
     /// A circuit over a module the compiler wrote, which has no source to
     /// compile from.
     pub fn from_module(m: Module) -> Self {
-        let regs = m.regs.iter().map(|r| r.reset).collect();
+        let regs = m.regs.iter().map(|r| r.reset.to_u128_lossy()).collect();
         let memories = m
             .mems
             .iter()
-            .map(|mem| vec![mem.reset.unwrap_or(0); mem.len as usize])
+            .map(|mem| {
+                let init = mem.reset.as_ref().map_or(0, |b| b.to_u128_lossy());
+                vec![init; mem.len as usize]
+            })
             .collect();
         let read_outputs = m.mems.iter().map(|mem| vec![0; mem.read.len()]).collect();
         Self { m, regs, inputs: HashMap::new(), memories, read_outputs, read_events: vec![] }
