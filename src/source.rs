@@ -142,10 +142,49 @@ impl Loader {
         if direct.is_file() {
             return Some(direct);
         }
+        let std_sub = target.strip_prefix("std/");
         for dir in &self.search {
             let candidate = dir.join(target);
             if candidate.is_file() {
                 return Some(candidate);
+            }
+            if let Some(sub) = std_sub {
+                let candidate = dir.join(sub);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        if let Some(env_paths) = std::env::var_os("DDL_STD_PATH") {
+            for dir in std::env::split_paths(&env_paths) {
+                let candidate = dir.join(target);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+                if let Some(sub) = std_sub {
+                    let candidate = dir.join(sub);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        // Fallback for `import "std/..."` when shipped beside the binary or
+        // run from a workspace root.
+        if let Some(sub) = std_sub {
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(exe_dir) = exe.parent()
+            {
+                for base in [exe_dir.join("std"), exe_dir.join("..").join("std")] {
+                    let candidate = base.join(sub);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+            let cwd_candidate = Path::new("std").join(sub);
+            if cwd_candidate.is_file() {
+                return Some(cwd_candidate);
             }
         }
         None
@@ -169,7 +208,7 @@ impl Loader {
             .iter()
             .map(|b| {
                 let note = "an import is resolved against the importing file's directory, \
-                            then against each `-I` directory";
+                            then each `-I` directory, then `DDL_STD_PATH` (and `std/` for `std/...` imports)";
                 // No span rather than a made-up one. `Span::at(0)` renders as
                 // line 1 of the first file, which is a place a reader will go
                 // and look at, and every byte of it will be innocent. This
