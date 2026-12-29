@@ -21,8 +21,7 @@
 //
 // Nothing here knows a path on any particular machine. Verilator is found on
 // PATH, or wherever `$VERILATOR` says, and when it is absent the test says so
-// and passes -- the same bargain `the_examples_still_compile` makes with the
-// K2G tree, because a check that cannot run must not be a check that fails.
+// and passes, because a check that cannot run locally must not fail the suite.
 //
 //   Linux/macOS   the package manager's `verilator`; nothing to configure.
 //   Windows       MSYS2's `mingw-w64-x86_64-verilator`. Its `verilator` is a
@@ -292,23 +291,27 @@ fn the_checked_in_verilog_is_what_this_compiler_produces() {
         }
         assert!(skip_output, "{}: banner has no -o", path.display());
 
-        // A file whose sources are not in this repository is not this
-        // repository's to answer for; `generated_verilog` already drops the
-        // hand-written stubs, and an unresolvable import is the K2G tree.
-        let Ok((map, load_diags)) = ddl::source::load_program(&inputs, include) else {
-            continue;
-        };
-        if !load_diags.is_empty() {
-            continue;
-        }
+        let (map, load_diags) = ddl::source::load_program(&inputs, include)
+            .unwrap_or_else(|e| panic!("{}: cannot load inputs: {}", path.display(), e));
+        assert!(
+            load_diags.is_empty(),
+            "{}: unresolved import:\n{}",
+            path.display(),
+            map.render_all(&load_diags)
+        );
         let opts = ddl::verilog::EmitOptions {
             regenerate_cmd: format!("ddl build {}", args.join(" ")),
             crossings: Vec::new(),
             lvt_bram,
             export,
         };
-        let Ok(fresh) = ddl::driver::compile_to_verilog(&map, &opts) else {
-            continue;
+        let fresh = match ddl::driver::compile_to_verilog(&map, &opts) {
+            Ok(v) => v,
+            Err(diags) => panic!(
+                "{}: failed to compile:\n{}",
+                path.display(),
+                map.render_all(&diags)
+            ),
         };
         assert_eq!(
             fresh.replace("\r\n", "\n"),
