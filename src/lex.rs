@@ -166,6 +166,12 @@ pub enum RawExpr {
     },
     /// `@width(T)` -- compile-time bit width of a type expression.
     WidthOf(Box<RawTypeExpr>),
+    /// `@try_cast(EnumType, expr)` -- fallibly validate raw integer bits into a
+    /// unit enum, yielding `(enum_val, valid)`.
+    TryCast {
+        ty: Box<RawTypeExpr>,
+        arg: Box<RawExpr>,
+    },
 }
 
 /// One argument inside `<...>` at a generic instantiation site.
@@ -2855,6 +2861,52 @@ unsafe fn try_parse_expr_1(
                 return Err(());
             }
             return Ok((RawExpr::WidthOf(Box::new(ty)), after_close));
+        }
+    }
+
+    // `@try_cast(<TypeExpr>, <Expr>)` -- its first argument is a type
+    // expression, mirroring `@width(<TypeExpr>)`.
+    let (is_try_cast, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "@try_cast");
+    if is_try_cast {
+        let (_, after_ws) = skip_whitespaces(tail, char_end_ptr);
+        let (has_open, after_open) = strip_prefix_on_match(after_ws, char_end_ptr, "(");
+        if has_open {
+            let (_, ty_start) = skip_trivia(after_open, char_end_ptr);
+            let (ty, after_ty) = try_parse_type_expr(ty_start, char_end_ptr)?;
+            let (_, after_ty_ws) = skip_trivia(after_ty, char_end_ptr);
+            let (has_comma, after_comma) = strip_prefix_on_match(after_ty_ws, char_end_ptr, ",");
+            if !has_comma {
+                diagnose(
+                    after_ty_ws,
+                    "expected `,` after target type in `@try_cast(Type, expr)`".to_string(),
+                    Some("write `let (val, valid) = @try_cast(MyEnum, raw)`".to_string()),
+                );
+                return Err(());
+            }
+            let (_, arg_start) = skip_trivia(after_comma, char_end_ptr);
+            let (arg, after_arg) =
+                try_parse_expr_opts(arg_start, char_end_ptr, parent_depth, false, true)?;
+            let (_, after_arg_ws) = skip_trivia(after_arg, char_end_ptr);
+            let (_, after_arg_ws) = match strip_prefix_on_match(after_arg_ws, char_end_ptr, ",") {
+                (true, after_trailing) => skip_trivia(after_trailing, char_end_ptr),
+                (false, p) => (0, p),
+            };
+            let (has_close, after_close) = strip_prefix_on_match(after_arg_ws, char_end_ptr, ")");
+            if !has_close {
+                diagnose(
+                    after_arg_ws,
+                    "expected `)` to close `@try_cast(...)`".to_string(),
+                    None,
+                );
+                return Err(());
+            }
+            return Ok((
+                RawExpr::TryCast {
+                    ty: Box::new(ty),
+                    arg: Box::new(arg),
+                },
+                after_close,
+            ));
         }
     }
 

@@ -786,12 +786,10 @@ fn a_struct_field_may_be_another_struct() {
 }
 
 #[test]
-fn a_sparse_enum_needs_a_wildcard_even_when_every_variant_is_covered() {
-    // 3 variants in a 2-bit tag leaves 2'b11 naming no variant. Covering all
-    // three arms used to be accepted, and the LAST arm silently became the
-    // fallback -- so reordering otherwise-equivalent arms changed what 2'b11
-    // produced.
-    let text = compile_err(concat!(
+fn covering_every_variant_of_a_sparse_enum_is_exhaustive() {
+    // An enum value can only hold one of its declared variants, so covering
+    // all 3 variants of a 2-bit enum is exhaustive without a `_` arm.
+    let v = compile(concat!(
         "enum logic_e: u2\n",
         "  LOGIC_AND\n",
         "  LOGIC_OR\n",
@@ -805,9 +803,9 @@ fn a_sparse_enum_needs_a_wildcard_even_when_every_variant_is_covered() {
         "    .LOGIC_XOR =>\n",
         "      o = a ^ b\n",
     ));
-    assert!(text.contains("covers every variant"), "{}", text);
-    assert!(text.contains("1 pattern(s) that name no variant"), "{}", text);
-    assert!(text.contains("reordering the arms"), "{}", text);
+    assert!(v.contains("case (op)"), "{}", v);
+    assert!(v.contains("default: "), "{}", v);
+    assert!(v.contains("a ^ b"), "{}", v);
 }
 
 #[test]
@@ -843,10 +841,10 @@ const SPARSE: &str = concat!(
 );
 
 #[test]
-fn unreachable_lets_a_sparse_enum_be_covered_by_name() {
-    // The three variants sit in a 2-bit tag, so 2'b11 names no variant. The
-    // author asserts it cannot occur, which is what `unique case` means.
-    let v = compile(&format!(
+fn unreachable_after_all_variants_is_a_hard_error() {
+    // Enum values cannot hold undeclared bit patterns, so a `_ => @unreachable`
+    // arm after covering all declared variants is unreachable.
+    let text = compile_err(&format!(
         concat!(
             "{}fun f (op: logic_e, a: u8, b: u8, o: out u8)\n",
             "  match op\n",
@@ -860,11 +858,8 @@ fn unreachable_lets_a_sparse_enum_be_covered_by_name() {
         ),
         SPARSE
     ));
-    // The last real arm serves the impossible pattern, which is sound
-    // precisely because it was declared impossible.
-    assert!(v.contains("case (op)"), "{}", v);
-    assert!(v.contains("default: "), "{}", v);
-    assert!(v.contains("a ^ b"), "{}", v);
+    assert!(text.contains("this arm is unreachable: every variant of `logic_e` is already covered"), "{}", text);
+    assert!(text.contains("t.ddl:13:5"), "should point at `_`:\n{}", text);
 }
 
 #[test]
@@ -906,7 +901,7 @@ fn unreachable_must_sit_on_a_catch_all() {
 }
 
 #[test]
-fn the_sparse_enum_error_names_unreachable_as_an_option() {
+fn wildcard_after_all_variants_is_a_hard_error() {
     let text = compile_err(&format!(
         concat!(
             "{}fun f (op: logic_e, a: u8, b: u8, o: out u8)\n",
@@ -917,10 +912,13 @@ fn the_sparse_enum_error_names_unreachable_as_an_option() {
             "      o = a | b\n",
             "    .LOGIC_XOR =>\n",
             "      o = a ^ b\n",
+            "    _ =>\n",
+            "      o = 8'd0\n",
         ),
         SPARSE
     ));
-    assert!(text.contains("@unreachable"), "{}", text);
+    assert!(text.contains("this arm is unreachable: every variant of `logic_e` is already covered"), "{}", text);
+    assert!(text.contains("t.ddl:13:5"), "should point at `_`:\n{}", text);
 }
 
 #[test]
@@ -934,8 +932,6 @@ fn a_match_diagnostic_points_at_the_match_not_the_file() {
             "      o = a & b\n",
             "    .LOGIC_OR =>\n",
             "      o = a | b\n",
-            "    .LOGIC_XOR =>\n",
-            "      o = a ^ b\n",
         ),
         SPARSE
     ));
@@ -952,20 +948,16 @@ fn every_unhandled_match_is_reported_not_just_the_first() {
             "      x = a\n",
             "    .LOGIC_OR =>\n",
             "      x = b\n",
-            "    .LOGIC_XOR =>\n",
-            "      x = a\n",
             "  match op\n",
             "    .LOGIC_AND =>\n",
             "      y = a\n",
             "    .LOGIC_OR =>\n",
             "      y = b\n",
-            "    .LOGIC_XOR =>\n",
-            "      y = a\n",
         ),
         SPARSE
     ));
     assert_eq!(
-        text.matches("covers every variant").count(),
+        text.matches("does not cover LOGIC_XOR").count(),
         2,
         "both matches should be reported:\n{}",
         text
@@ -988,7 +980,6 @@ fn crlf_parses_the_same_as_lf() {
             "      o = a | b\n",
             "    .LOGIC_XOR =>\n",
             "      o = a ^ b\n",
-            "    _ => @unreachable\n",
         ),
         SPARSE
     );
@@ -1167,7 +1158,7 @@ fn an_unknown_variant_inside_an_alternative_is_caught() {
 }
 
 #[test]
-fn or_patterns_compose_with_unreachable_on_a_sparse_enum() {
+fn or_patterns_cover_a_sparse_enum_without_wildcard() {
     let v = compile(&format!(
         concat!(
             "{}fun f (op: logic_e, a: u8, b: u8, o: out u8)\n",
@@ -1176,7 +1167,6 @@ fn or_patterns_compose_with_unreachable_on_a_sparse_enum() {
             "      o = a & b\n",
             "    .LOGIC_XOR =>\n",
             "      o = a ^ b\n",
-            "    _ => @unreachable\n",
         ),
         SPARSE
     ));
@@ -1300,12 +1290,11 @@ const UOP: &str = concat!(
 
 #[test]
 fn a_struct_is_built_field_by_field() {
-    // How k2g_decode writes a 28-field uop: zero it, then assign the fields
-    // that this opcode uses.
+    // Initialize with an explicit enum variant, then update fields selectively.
     let v = compile(&format!(
         concat!(
             "{}fun build (k: kind_e, d: u5, i: u8, o: out uop_t)\n",
-            "  var u: uop_t = @zeroed()\n",
+            "  var u: uop_t = uop_t(K_NOP, 5'd0, 8'd0)\n",
             "  u.kind = k\n",
             "  u.dst = d\n",
             "  u.imm = i\n",
@@ -1313,7 +1302,6 @@ fn a_struct_is_built_field_by_field() {
         ),
         UOP
     ));
-    assert!(v.contains("15'd0"), "starts from zero:\n{}", v);
     assert!(v.contains("output [14:0] o"), "2 + 5 + 8 bits:\n{}", v);
     // Each write keeps the bits it did not touch.
     assert!(v.contains("{k, "), "{}", v);
@@ -1330,7 +1318,7 @@ fn a_part_select_always_reads_from_a_name() {
     let v = compile(&format!(
         concat!(
             "{}fun build (k: kind_e, d: u5, i: u8, o: out uop_t)\n",
-            "  var u: uop_t = @zeroed()\n",
+            "  var u: uop_t = uop_t(K_NOP, 5'd0, 8'd0)\n",
             "  u.kind = k\n",
             "  u.dst = d\n",
             "  u.imm = i\n",
@@ -1385,7 +1373,7 @@ fn a_nested_field_can_be_assigned() {
 #[test]
 fn assigning_an_unknown_field_is_rejected() {
     let text = compile_err(&format!(
-        "{}fun f (k: kind_e, o: out uop_t)\n  var u: uop_t = @zeroed()\n  u.nope = k\n  o = u\n",
+        "{}fun f (k: kind_e, o: out uop_t)\n  var u: uop_t = uop_t(K_NOP, 5'd0, 8'd0)\n  u.nope = k\n  o = u\n",
         UOP
     ));
     assert!(text.contains("has no field `nope`"), "{}", text);
@@ -1395,7 +1383,7 @@ fn assigning_an_unknown_field_is_rejected() {
 #[test]
 fn a_field_assignment_is_type_checked() {
     let text = compile_err(&format!(
-        "{}fun f (x: u8, o: out uop_t)\n  var u: uop_t = @zeroed()\n  u.dst = x\n  o = u\n",
+        "{}fun f (x: u8, o: out uop_t)\n  var u: uop_t = uop_t(K_NOP, 5'd0, 8'd0)\n  u.dst = x\n  o = u\n",
         UOP
     ));
     assert!(text.contains("cannot assign"), "{}", text);
@@ -1420,9 +1408,15 @@ fn zeroed_needs_a_type_it_can_take_from_context() {
 
 #[test]
 fn zeroed_takes_the_type_of_an_assignment_target() {
-    let v = compile(&format!(
-        "{}fun f (o: out uop_t)\n  var u: uop_t = @zeroed()\n  u.dst = 5'd0\n  o = u\n",
-        UOP
+    let v = compile(concat!(
+        "struct raw_uop_t\n",
+        "  tag: u2\n",
+        "  dst: u5\n",
+        "  imm: u8\n",
+        "fun f (o: out raw_uop_t)\n",
+        "  var u: raw_uop_t = @zeroed()\n",
+        "  u.dst = 5'd0\n",
+        "  o = u\n",
     ));
     assert!(v.contains("15'd0"), "{}", v);
 }
@@ -1511,7 +1505,7 @@ fn a_register_can_hold_a_struct_and_be_updated_field_by_field() {
     let v = compile(&format!(
         concat!(
             "{}process p (src: buffer in kind_e, o: buffer out uop_t)\n",
-            "  var acc: uop_t = @zeroed()\n",
+            "  var acc: uop_t = uop_t(K_NOP, 5'd0, 8'd0)\n",
             "  let (k, go) = @try_rcv(src)\n",
             "  if go then\n",
             "    acc.kind = k\n",

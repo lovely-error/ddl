@@ -161,8 +161,6 @@ fn a_match_routes_each_item_to_at_most_one_output_under_back_pressure() {
         "      @send(b, v)\n",
         "    .Nowhere v =>\n",
         "      let ignored: u8 = v\n",
-        "    _ =>\n",
-        "      let unused: u8 = 8'd0\n",
     );
     // `{tag, payload}`, the tag in the high bits, in declaration order.
     let route = |i: u128| i % 3;

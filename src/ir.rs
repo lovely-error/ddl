@@ -1791,10 +1791,56 @@ impl<'a> Lowerer<'a> {
         self.emit(pair, Op::Concat(vec![e1, e0]))
     }
 
-    /// The literal a value is, if it is one.
+    /// The literal bit pattern a value folds to, if it is a compile-time
+    /// constant (handling `Const`, `Cast`, `Concat`, and `Repeat` up to 128
+    /// bits so struct constructors like `uop_t(K_NOP, 5'd0, 8'd0)` and tagged
+    /// variants like `.Some(8'd5)` work as register and memory reset values).
     pub fn const_of(&self, v: ValueId) -> Option<u128> {
-        match self.values[v.0 as usize].op {
-            Op::Const(k) => Some(k),
+        let def = &self.values[v.0 as usize];
+        let w = def.ty.bit_width();
+        let mask = |val: u128, bits: u32| -> u128 {
+            if bits >= 128 {
+                val
+            } else if bits == 0 {
+                0
+            } else {
+                val & ((1u128 << bits) - 1)
+            }
+        };
+        match &def.op {
+            // Direct `Op::Const(k)` is valid at any width (e.g. `@zeroed()`
+            // on a 256-bit `[u32; 8]` array register resets to `256'd0`).
+            Op::Const(k) => Some(*k),
+            Op::Cast { arg } => {
+                self.const_of(*arg)
+                    .map(|k| if w > 128 { k } else { mask(k, w) })
+            }
+            Op::Concat(parts) if w <= 128 => {
+                let mut acc: u128 = 0;
+                for &p in parts {
+                    let pw = self.values[p.0 as usize].ty.bit_width();
+                    let pv = self.const_of(p)?;
+                    if pw >= 128 {
+                        acc = pv;
+                    } else {
+                        acc = (acc << pw) | mask(pv, pw);
+                    }
+                }
+                Some(mask(acc, w))
+            }
+            Op::Repeat { arg, times } if w <= 128 => {
+                let aw = self.values[arg.0 as usize].ty.bit_width();
+                let av = mask(self.const_of(*arg)?, aw);
+                let mut acc: u128 = 0;
+                for _ in 0..*times {
+                    if aw >= 128 {
+                        acc = av;
+                    } else {
+                        acc = (acc << aw) | av;
+                    }
+                }
+                Some(mask(acc, w))
+            }
             _ => None,
         }
     }
@@ -2496,17 +2542,20 @@ pub fn lower_process(
             let reset = match &var_decl.assign_val {
                 None => None,
                 Some(e) => {
-                    let v = lower_expr_expecting(&mut low, e, Some(&elem), &env, sink)?;
-                    match &low.values[v.0 as usize].op {
-                        Op::Const(k) => Some(*k),
-                        _ => {
+                    let anchor = low.push_anchor(map.span_of(&var_decl.head_name()));
+                    let v = lower_expr_expecting(&mut low, e, Some(&elem), &env, sink);
+                    low.pop_anchor(anchor);
+                    let v = v?;
+                    match low.const_of(v) {
+                        Some(k) => Some(k),
+                        None => {
                             sink.push(
                                 Diag::error(
                                     map.span_of(&var_decl.head_name()),
                                     "a memory resets every element to the same constant",
                                 )
                                 .with_note(
-                                    "write `@zeroed()`, or leave the initialiser off for a memory that powers up undefined",
+                                    "write a constant reset value (such as `@zeroed()` or an enum variant), or leave the initialiser off for a memory that powers up undefined",
                                 ),
                             );
                             return None;
@@ -2544,10 +2593,13 @@ pub fn lower_process(
                 return None;
             }
         };
-        let reset_value = lower_expr_expecting(&mut low, init, Some(&ty), &env, sink)?;
-        let reset = match &low.values[reset_value.0 as usize].op {
-            Op::Const(k) => *k,
-            _ => {
+        let anchor = low.push_anchor(map.span_of(&var_decl.head_name()));
+        let reset_value = lower_expr_expecting(&mut low, init, Some(&ty), &env, sink);
+        low.pop_anchor(anchor);
+        let reset_value = reset_value?;
+        let reset = match low.const_of(reset_value) {
+            Some(k) => k,
+            None => {
                 sink.err_at(
                     &var_decl.head_name(),
                     "a register's reset value must be a constant",
@@ -3266,6 +3318,7 @@ pub fn expr_anchor(expr: &PrecResExpr) -> Option<AlphanumSpan> {
         PrecResExpr::Path { base, member } => expr_anchor(base).or(Some(member.clone())),
         PrecResExpr::Turbofish { base, .. } => expr_anchor(base),
         PrecResExpr::WidthOf(_) | PrecResExpr::Literal(_) | PrecResExpr::Builtin(_) => None,
+        PrecResExpr::TryCast { arg, .. } => expr_anchor(arg),
     }
 }
 
@@ -3298,6 +3351,10 @@ fn lower_stmt_at(
     match stmt {
         PrecResInnerStmt::VarDecl(decl) => {
             let name = anumspan_to_str(&decl.head_name()).to_string();
+
+            if let Some(PrecResExpr::TryCast { ty, arg }) = &decl.assign_val {
+                return lower_try_cast_binding(low, decl, ty, arg, env, sink);
+            }
 
             // A tuple binding takes one name per result: `@first_one` /
             // `@last_one`, a `fun` with several `out` parameters, or
@@ -4460,7 +4517,26 @@ pub fn lower_expr_expecting(
             match b {
                 BuiltinOp::Zeroed if args.is_empty() => {
                     return match want {
-                        Some(ty) => Some(low.emit(ty.clone(), Op::Const(0))),
+                        Some(ty) => {
+                            if let Some(ename) = first_enum_in_ty(ty, low.syms) {
+                                let msg = if matches!(ty, Ty::Enum { .. }) {
+                                    format!("cannot construct enum `{}` with `@zeroed()`", ename)
+                                } else {
+                                    format!(
+                                        "cannot construct `{}` with `@zeroed()` because it contains enum `{}`",
+                                        ty.display(),
+                                        ename
+                                    )
+                                };
+                                sink.push(
+                                    Diag::error(low.here(), msg).with_note(
+                                        "enums must be initialized with one of their declared variants",
+                                    ),
+                                );
+                                return None;
+                            }
+                            Some(low.emit(ty.clone(), Op::Const(0)))
+                        }
                         None => {
                             sink.err_span(
                                 low.here(),
@@ -4469,6 +4545,9 @@ pub fn lower_expr_expecting(
                             None
                         }
                     };
+                }
+                BuiltinOp::UninitReturn if args.is_empty() => {
+                    return want.map(|ty| low.emit(ty.clone(), Op::Const(0)));
                 }
                 // `@cast(x)` reinterprets the bits as the type the context
                 // wants. The width has to match exactly -- changing it is what
@@ -4487,6 +4566,42 @@ pub fn lower_expr_expecting(
                     };
                     let arg = lower_expr(low, &args[0], env, sink)?;
                     let have = low.ty_of(arg);
+                    if let Some(ename) = first_enum_in_ty(&ty, low.syms) {
+                        let is_tagged = low
+                            .syms
+                            .enums
+                            .get(&ename)
+                            .is_some_and(|d| d.is_tagged_union());
+                        let msg = if matches!(&ty, Ty::Enum { .. }) {
+                            format!("cannot `@cast` into enum `{}`", ename)
+                        } else {
+                            format!(
+                                "cannot `@cast` into `{}` because it contains enum `{}`",
+                                ty.display(),
+                                ename
+                            )
+                        };
+                        let note = if is_tagged {
+                            format!(
+                                "`{}` carries payloads; construct one of its variants explicitly",
+                                ename
+                            )
+                        } else if matches!(&ty, Ty::Enum { .. }) {
+                            format!(
+                                "use `let (v, ok) = @try_cast({}, ...)` to validate raw bits into `{}`",
+                                ename, ename
+                            )
+                        } else {
+                            format!(
+                                "validate enum `{}` with `@try_cast({}, ...)` and construct `{}` explicitly",
+                                ename,
+                                ename,
+                                ty.display()
+                            )
+                        };
+                        sink.push(Diag::error(low.here(), msg).with_note(note));
+                        return None;
+                    }
                     let widths_agree = have.bit_width() == ty.bit_width();
                     if !widths_agree {
                         sink.push(
@@ -4763,6 +4878,17 @@ pub fn lower_expr(
                 None
             }
         },
+
+        PrecResExpr::TryCast { .. } => {
+            sink.push(
+                Diag::error(
+                    low.here(),
+                    "`@try_cast` produces two values `(value, valid)` and must be bound with a tuple `let`",
+                )
+                .with_note("write `let (val, valid) = @try_cast(EnumType, raw)`"),
+            );
+            None
+        }
 
         PrecResExpr::Call { base, args } => {
             match &**base {
@@ -5700,6 +5826,197 @@ fn lower_priority_enc_binding(
             found_name,
             Binding {
                 value: Some(found_val),
+                ty: Ty::BOOL,
+                is_output: false,
+                is_mutable: decl.is_mutable,
+            },
+        );
+    }
+    Some(())
+}
+
+/// Finds the first `Ty::Enum` contained directly or recursively inside `ty`
+/// (through structs, arrays, and memories).
+fn first_enum_in_ty(ty: &Ty, syms: &Symbols) -> Option<String> {
+    match ty {
+        Ty::Enum { name, .. } => Some(name.clone()),
+        Ty::Array(elem, _) | Ty::Mem { elem, .. } => first_enum_in_ty(elem, syms),
+        Ty::Struct { name, .. } => syms
+            .structs
+            .get(name)
+            .and_then(|s| s.fields.iter().find_map(|(_, ty)| first_enum_in_ty(ty, syms))),
+        Ty::UInt(_) | Ty::SInt(_) => None,
+    }
+}
+
+/// Lowers `let (val, valid) = @try_cast(EnumType, raw)` into a case check
+/// against `EnumType`'s declared discriminants plus an unclamped cast.
+fn lower_try_cast_binding(
+    low: &mut Lowerer,
+    decl: &crate::parse::VarDeclStmt,
+    ty_expr: &crate::parse::PrecTypeExpr,
+    arg_expr: &PrecResExpr,
+    env: &mut Env,
+    sink: &mut DiagSink,
+) -> Option<()> {
+    if decl.names().len() != 2 {
+        sink.push(
+            Diag::error(
+                low.span(&decl.head_name()),
+                format!(
+                    "`@try_cast` produces 2 values `(value, valid)` but {} name(s) were bound",
+                    decl.names().len()
+                ),
+            )
+            .with_note("write `let (val, valid) = @try_cast(EnumType, raw)`"),
+        );
+        return None;
+    }
+    if decl.ty_expr.is_some() {
+        sink.push(
+            Diag::error(
+                low.span(&decl.head_name()),
+                "a tuple binding cannot carry a type annotation",
+            )
+            .with_note("the target enum type is already the first argument of `@try_cast(EnumType, raw)`"),
+        );
+        return None;
+    }
+
+    let target_ty = match resolve_type_expr(ty_expr, low.syms) {
+        Ok(t) => t,
+        Err(e) => {
+            sink.err_at(&decl.head_name(), e.message());
+            return None;
+        }
+    };
+    let enum_name = match &target_ty {
+        Ty::Enum { name, .. } => name.clone(),
+        other => {
+            sink.push(
+                Diag::error(
+                    low.span(&decl.head_name()),
+                    format!(
+                        "`@try_cast` targets an enum type, found `{}`",
+                        other.display()
+                    ),
+                )
+                .with_note("pass a numeric/unit enum as the first argument of `@try_cast(EnumType, raw)`"),
+            );
+            return None;
+        }
+    };
+    let def = low.syms.enums.get(&enum_name)?.clone();
+    if def.is_tagged_union() {
+        sink.push(
+            Diag::error(
+                low.span(&decl.head_name()),
+                format!(
+                    "cannot `@try_cast` into tagged enum `{}` because it carries payloads",
+                    enum_name
+                ),
+            )
+            .with_note("`@try_cast` only validates unit/numeric enums without variant payloads"),
+        );
+        return None;
+    }
+
+    let arg_id = lower_expr(low, arg_expr, env, sink)?;
+    let have = low.ty_of(arg_id);
+    let have_w = match have {
+        Ty::UInt(w) => w,
+        Ty::SInt(w) => {
+            sink.push(
+                Diag::error(
+                    low.span(&decl.head_name()),
+                    format!(
+                        "`@try_cast` expects an unsigned integer (`u{}`), found `{}`",
+                        def.tag_width,
+                        Ty::SInt(w).display()
+                    ),
+                )
+                .with_note("convert the input with `@unsigned(...)` first"),
+            );
+            return None;
+        }
+        other => {
+            sink.push(
+                Diag::error(
+                    low.span(&decl.head_name()),
+                    format!(
+                        "`@try_cast` expects an unsigned integer (`u{}`), found `{}`",
+                        def.tag_width,
+                        other.display()
+                    ),
+                )
+                .with_note("convert the input to raw unsigned bits first"),
+            );
+            return None;
+        }
+    };
+    if have_w != def.tag_width {
+        sink.push(
+            Diag::error(
+                low.span(&decl.head_name()),
+                format!(
+                    "`@try_cast` cannot change width: `{}` is {} bits, `{}` is {}",
+                    have.display(),
+                    have_w,
+                    enum_name,
+                    def.tag_width
+                ),
+            )
+            .with_note("use `@zext` or `@trunc` to match the enum's tag width"),
+        );
+        return None;
+    }
+
+    // Pure IR constant-fold when every bit pattern of `tag_width` is a
+    // declared variant, avoiding an unreachable `default:` branch in Verilog
+    // `case` while keeping semantics uniform across all unit enums.
+    let all_patterns_covered =
+        def.tag_width < 127 && (def.variants.len() as u128) == (1u128 << def.tag_width);
+    let valid_val = if all_patterns_covered {
+        low.emit(Ty::BOOL, Op::Const(1))
+    } else {
+        let one = low.emit(Ty::BOOL, Op::Const(1));
+        let zero = low.emit(Ty::BOOL, Op::Const(0));
+        let labels: Vec<u128> = def.variants.iter().map(|(_, d)| *d).collect();
+        low.emit(
+            Ty::BOOL,
+            Op::Case {
+                scrutinee: arg_id,
+                arms: vec![(labels, one)],
+                default: zero,
+            },
+        )
+    };
+    let enum_val = low.emit(target_ty.clone(), Op::Cast { arg: arg_id });
+
+    let val_name = anumspan_to_str(&decl.names()[0]).to_string();
+    let valid_name = anumspan_to_str(&decl.names()[1]).to_string();
+    if val_name != "_" {
+        low.values[enum_val.0 as usize]
+            .name
+            .get_or_insert(val_name.clone());
+        env.insert(
+            val_name,
+            Binding {
+                value: Some(enum_val),
+                ty: target_ty,
+                is_output: false,
+                is_mutable: decl.is_mutable,
+            },
+        );
+    }
+    if valid_name != "_" {
+        low.values[valid_val.0 as usize]
+            .name
+            .get_or_insert(valid_name.clone());
+        env.insert(
+            valid_name,
+            Binding {
+                value: Some(valid_val),
                 ty: Ty::BOOL,
                 is_output: false,
                 is_mutable: decl.is_mutable,
