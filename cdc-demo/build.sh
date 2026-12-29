@@ -276,16 +276,16 @@ fi
 case "$ARM" in
     # wi_r/ri_r are the stored index registers inside pipe_cdc's g_stored
     # block; arm F has neither, by construction.
-    a|b) WANT="write_salt read_salt wi_r ri_r o_wsalt_q src_rsalt_q" ;;
+    a|b) WANT="write_salt read_salt wi_r ri_r v_o_wsalt_q v_src_rsalt_q" ;;
     # Arm F has no index REGISTERS by construction -- that is the point of it --
     # so they are not in the list. The salts still must be there.
-    f)   WANT="write_salt read_salt o_wsalt_q src_rsalt_q" ;;
-    c)   WANT="write_salt read_salt wi_r ri_r o_wsalt_q src_rsalt_q rs_meta rs_sync ws_meta ws_sync rs2_meta rs2_sync ws2_meta ws2_sync" ;;
+    f)   WANT="write_salt read_salt v_o_wsalt_q v_src_rsalt_q" ;;
+    c)   WANT="write_salt read_salt wi_r ri_r v_o_wsalt_q v_src_rsalt_q rs_meta rs_sync ws_meta ws_sync rs2_meta rs2_sync ws2_meta ws2_sync" ;;
     e)   WANT="wbin rbin wgray rgray wgray_meta wgray_sync rgray_meta rgray_sync" ;;
     # Arm G checks the same FIFO registers PLUS the reset handshake, which is
     # the part arm E never had -- and the process cores either side of it, so a
     # crossing left standing with the logic around it optimised away is caught.
-    g)   WANT="wbin rbin wgray rgray wgray_meta wgray_sync rgray_meta rgray_sync resetting f_meta f_sync f_applied ack_meta ack_sync o_wsalt_q src_rsalt_q" ;;
+    g)   WANT="wbin rbin wgray rgray wgray_meta wgray_sync rgray_meta rgray_sync resetting f_meta f_sync f_applied ack_meta ack_sync v_o_wsalt_q v_src_rsalt_q" ;;
 esac
 
 VG="$(ls "$WORK"/impl/gwsynthesis/*.vg "$WORK"/impl/pnr/*.vg 2>/dev/null | head -1)"

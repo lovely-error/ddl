@@ -419,8 +419,8 @@ fn a_sequence_of_only_offers_never_stalls() {
 fn an_unconditional_send_adds_no_gate() {
     let v = compile(EARLY_AND_LATE);
     assert!(!v.contains("_clear"), "{}", v);
-    assert!(!v.contains("x_push"), "{}", v);
-    assert!(v.contains("wire shift2 = !y_full;"), "{}", v);
+    assert!(!v.contains("v_x_push"), "{}", v);
+    assert!(v.contains("wire v_shift2 = !v_y_full;"), "{}", v);
 }
 
 #[test]
@@ -434,22 +434,22 @@ fn a_conditional_send_guards_its_room_and_its_push() {
         "  |||\n",
         "  @send(all, a)\n",
     ));
-    let clear = v.lines().find(|l| l.contains("wire odd_clear = ")).unwrap_or_else(|| panic!("{}", v));
-    assert!(clear.contains("odd_room |"), "{}", clear);
-    let push = v.lines().find(|l| l.contains("wire odd_push = ")).unwrap_or_else(|| panic!("{}", v));
-    assert!(push.contains("push1"), "{}", push);
-    let shift1 = v.lines().find(|l| l.contains("wire shift1 = ")).unwrap_or_else(|| panic!("{}", v));
-    assert!(shift1.contains("odd_clear"), "{}", shift1);
+    let clear = v.lines().find(|l| l.contains("wire v_odd_clear = ")).unwrap_or_else(|| panic!("{}", v));
+    assert!(clear.contains("v_odd_room |"), "{}", clear);
+    let push = v.lines().find(|l| l.contains("wire v_odd_push = ")).unwrap_or_else(|| panic!("{}", v));
+    assert!(push.contains("v_push1"), "{}", push);
+    let shift1 = v.lines().find(|l| l.contains("wire v_shift1 = ")).unwrap_or_else(|| panic!("{}", v));
+    assert!(shift1.contains("v_odd_clear"), "{}", shift1);
 }
 
 #[test]
 fn an_offer_is_not_waited_for_and_pushes_only_into_room() {
     let v = compile(OFFER);
-    for line in v.lines().filter(|l| l.contains("wire shift")) {
+    for line in v.lines().filter(|l| l.contains("wire v_shift")) {
         assert!(!line.contains("side"), "a shift waits on an offer: {}", line);
     }
-    let push = v.lines().find(|l| l.contains("wire side_push = ")).unwrap_or_else(|| panic!("{}", v));
-    assert!(push.contains("side_room"), "{}", push);
+    let push = v.lines().find(|l| l.contains("wire v_side_push = ")).unwrap_or_else(|| panic!("{}", v));
+    assert!(push.contains("v_side_room"), "{}", push);
 }
 
 // ---- the graph -------------------------------------------------------------

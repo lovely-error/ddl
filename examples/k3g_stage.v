@@ -16,63 +16,63 @@ module k3g_stage_core (
     output [97:0] uops_data
 );
 
-  reg [1:0] iops_rsalt_q;
-  reg [48:0] uops_e0;
-  reg [48:0] uops_e1;
-  reg [1:0] uops_wsalt_q;
+  reg [1:0] v_iops_rsalt_q;
+  reg [48:0] v_uops_e0;
+  reg [48:0] v_uops_e1;
+  reg [1:0] v_uops_wsalt_q;
 
-  wire iops_ridx = iops_rsalt_q[0] ^ iops_rsalt_q[1];
-  wire [31:0] iops_item = iops_ridx ? iops_data[63:32] : iops_data[31:0];
-  wire uops_full = uops_wsalt_q == (~uops_rsalt);
-  wire uops_room = !uops_full;
-  wire iops_empty = iops_wsalt == iops_rsalt_q;
-  wire iops_xfer = !iops_empty;
-  wire iops_empty_1 = iops_wsalt == iops_rsalt_q;
-  wire iops_present = !iops_empty_1;
-  wire [48:0] out = 49'd0;
-  wire [48:0] n28 = {iops_item[31:29], out[45:0]};
-  wire [48:0] n33 = {n28[48:46], iops_item[28:26], n28[42:0]};
-  wire [48:0] n37 = {n33[48:43], iops_item[25:21], n33[37:0]};
-  wire [48:0] n41 = {n37[48:38], iops_item[20:16], n37[32:0]};
-  wire [48:0] n47 = {n41[48:33], {16'd0, iops_item[15:0]}, n41[0]};
-  wire [2:0] n49 = iops_item[28:26];
-  reg [48:0] n56;
-  wire taken = uops_room & iops_present;
-  wire n58 = iops_present & taken;
-  wire consumed = iops_xfer & n58;
-  wire iops_take = iops_xfer & n58;
-  wire uops_push = uops_room & iops_present;
-  wire uops_widx = uops_wsalt_q[0] ^ uops_wsalt_q[1];
+  wire v_iops_ridx = v_iops_rsalt_q[0] ^ v_iops_rsalt_q[1];
+  wire [31:0] v_iops_item = v_iops_ridx ? iops_data[63:32] : iops_data[31:0];
+  wire v_uops_full = v_uops_wsalt_q == (~uops_rsalt);
+  wire v_uops_room = !v_uops_full;
+  wire v_iops_empty = iops_wsalt == v_iops_rsalt_q;
+  wire v_iops_xfer = !v_iops_empty;
+  wire v_iops_empty_1 = iops_wsalt == v_iops_rsalt_q;
+  wire v_iops_present = !v_iops_empty_1;
+  wire [48:0] v_out = 49'd0;
+  wire [48:0] w_28 = {v_iops_item[31:29], v_out[45:0]};
+  wire [48:0] w_33 = {w_28[48:46], v_iops_item[28:26], w_28[42:0]};
+  wire [48:0] w_37 = {w_33[48:43], v_iops_item[25:21], w_33[37:0]};
+  wire [48:0] w_41 = {w_37[48:38], v_iops_item[20:16], w_37[32:0]};
+  wire [48:0] w_47 = {w_41[48:33], {16'd0, v_iops_item[15:0]}, w_41[0]};
+  wire [2:0] w_49 = v_iops_item[28:26];
+  reg [48:0] w_56;
+  wire v_taken = v_uops_room & v_iops_present;
+  wire w_58 = v_iops_present & v_taken;
+  wire v_consumed = v_iops_xfer & w_58;
+  wire v_iops_take = v_iops_xfer & w_58;
+  wire v_uops_push = v_uops_room & v_iops_present;
+  wire v_uops_widx = v_uops_wsalt_q[0] ^ v_uops_wsalt_q[1];
 
   always @* begin
-    case (n49)
-      3'd3, 3'd4: n56 = {n47[48:1], 1'b1};
-      default: n56 = {n47[48:1], 1'b0};
+    case (w_49)
+      3'd3, 3'd4: w_56 = {w_47[48:1], 1'b1};
+      default: w_56 = {w_47[48:1], 1'b0};
     endcase
   end
 
-  assign iops_rsalt = iops_rsalt_q;
-  assign uops_wsalt = uops_wsalt_q;
-  assign uops_data = {uops_e1, uops_e0};
+  assign iops_rsalt = v_iops_rsalt_q;
+  assign uops_wsalt = v_uops_wsalt_q;
+  assign uops_data = {v_uops_e1, v_uops_e0};
 
   always @(posedge clk) begin
     if (!rst_n) begin
-      iops_rsalt_q <= 2'd0;
-      uops_e0 <= 49'd0;
-      uops_e1 <= 49'd0;
-      uops_wsalt_q <= 2'd0;
+      v_iops_rsalt_q <= 2'd0;
+      v_uops_e0 <= 49'd0;
+      v_uops_e1 <= 49'd0;
+      v_uops_wsalt_q <= 2'd0;
     end else begin
-      iops_rsalt_q <= (iops_take ? (iops_rsalt_q ^ (iops_ridx ? 2'd2 : 2'd1)) : iops_rsalt_q);
-      uops_e0 <= ((uops_push & (!uops_widx)) ? n56 : uops_e0);
-      uops_e1 <= ((uops_push & uops_widx) ? n56 : uops_e1);
-      uops_wsalt_q <= (uops_push ? (uops_wsalt_q ^ (uops_widx ? 2'd2 : 2'd1)) : uops_wsalt_q);
+      v_iops_rsalt_q <= (v_iops_take ? (v_iops_rsalt_q ^ (v_iops_ridx ? 2'd2 : 2'd1)) : v_iops_rsalt_q);
+      v_uops_e0 <= ((v_uops_push & (!v_uops_widx)) ? w_56 : v_uops_e0);
+      v_uops_e1 <= ((v_uops_push & v_uops_widx) ? w_56 : v_uops_e1);
+      v_uops_wsalt_q <= (v_uops_push ? (v_uops_wsalt_q ^ (v_uops_widx ? 2'd2 : 2'd1)) : v_uops_wsalt_q);
     end
   end
 
 `ifdef SIMULATION
   always @(posedge clk) begin
     if (rst_n) begin
-      if (!(((!(iops_present & taken)) | consumed))) $error("%m: @assert failed");
+      if (!(((!(v_iops_present & v_taken)) | v_consumed))) $error("%m: @assert failed");
     end
   end
 `endif
@@ -90,28 +90,28 @@ module ddl_wport_to_salt_32 (
     input  [31:0] data_write_in
 );
 
-  reg [31:0] o_e0;
-  reg [31:0] o_e1;
-  reg [1:0] o_wsalt_q;
+  reg [31:0] v_o_e0;
+  reg [31:0] v_o_e1;
+  reg [1:0] v_o_wsalt_q;
 
-  wire o_widx = o_wsalt_q[0] ^ o_wsalt_q[1];
-  wire o_full = o_wsalt_q == (~o_rsalt);
-  wire room = !o_full;
-  wire push = receive_en & room;
+  wire v_o_widx = v_o_wsalt_q[0] ^ v_o_wsalt_q[1];
+  wire v_o_full = v_o_wsalt_q == (~o_rsalt);
+  wire v_room = !v_o_full;
+  wire v_push = receive_en & v_room;
 
-  assign can_receive = room;
-  assign o_data = {o_e1, o_e0};
-  assign o_wsalt = o_wsalt_q;
+  assign can_receive = v_room;
+  assign o_data = {v_o_e1, v_o_e0};
+  assign o_wsalt = v_o_wsalt_q;
 
   always @(posedge clk) begin
     if (!rst_n) begin
-      o_e0 <= 32'd0;
-      o_e1 <= 32'd0;
-      o_wsalt_q <= 2'd0;
+      v_o_e0 <= 32'd0;
+      v_o_e1 <= 32'd0;
+      v_o_wsalt_q <= 2'd0;
     end else begin
-      o_e0 <= ((push & (!o_widx)) ? data_write_in : o_e0);
-      o_e1 <= ((push & o_widx) ? data_write_in : o_e1);
-      o_wsalt_q <= (push ? (o_wsalt_q ^ (o_widx ? 2'd2 : 2'd1)) : o_wsalt_q);
+      v_o_e0 <= ((v_push & (!v_o_widx)) ? data_write_in : v_o_e0);
+      v_o_e1 <= ((v_push & v_o_widx) ? data_write_in : v_o_e1);
+      v_o_wsalt_q <= (v_push ? (v_o_wsalt_q ^ (v_o_widx ? 2'd2 : 2'd1)) : v_o_wsalt_q);
     end
   end
 
@@ -128,23 +128,23 @@ module ddl_salt_to_rport_49 (
     output [48:0] data_read_out
 );
 
-  reg [1:0] rsalt_q;
+  reg [1:0] v_rsalt_q;
 
-  wire i_empty = i_wsalt == rsalt_q;
-  wire has_item = !i_empty;
-  wire i_ridx = rsalt_q[0] ^ rsalt_q[1];
-  wire [48:0] i_item = i_ridx ? i_data[97:49] : i_data[48:0];
-  wire take = has_item & drop_item;
+  wire v_i_empty = i_wsalt == v_rsalt_q;
+  wire v_has_item = !v_i_empty;
+  wire v_i_ridx = v_rsalt_q[0] ^ v_rsalt_q[1];
+  wire [48:0] v_i_item = v_i_ridx ? i_data[97:49] : i_data[48:0];
+  wire v_take = v_has_item & drop_item;
 
-  assign data_read_out = i_item;
-  assign has_data = has_item;
-  assign i_rsalt = rsalt_q;
+  assign data_read_out = v_i_item;
+  assign has_data = v_has_item;
+  assign i_rsalt = v_rsalt_q;
 
   always @(posedge clk) begin
     if (!rst_n) begin
-      rsalt_q <= 2'd0;
+      v_rsalt_q <= 2'd0;
     end else begin
-      rsalt_q <= (take ? (rsalt_q ^ (i_ridx ? 2'd2 : 2'd1)) : rsalt_q);
+      v_rsalt_q <= (v_take ? (v_rsalt_q ^ (v_i_ridx ? 2'd2 : 2'd1)) : v_rsalt_q);
     end
   end
 

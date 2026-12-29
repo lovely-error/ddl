@@ -31,38 +31,38 @@ module serve (
     output [7:0]  data
 );
 
-  wire [1:0] req_e_tag = r[17:16];
-  wire [15:0] a = r[15:0];
-  wire [7:0] d = r[15:8];
-  reg [7:0] n12;
-  reg n13;
-  reg [7:0] n14;
+  wire [1:0] v_req_e_tag = r[17:16];
+  wire [15:0] v_a = r[15:0];
+  wire [7:0] v_d = r[15:8];
+  reg [7:0] w_12;
+  reg w_13;
+  reg [7:0] w_14;
 
   always @* begin
-    case (req_e_tag)
-      2'd1: n12 = a[15:8];
-      default: n12 = 8'd0;
+    case (v_req_e_tag)
+      2'd1: w_12 = v_a[15:8];
+      default: w_12 = 8'd0;
     endcase
   end
 
   always @* begin
-    case (req_e_tag)
-      2'd0: n13 = 1'b0;
-      2'd1: n13 = 1'b0;
-      2'd2: n13 = 1'b1;
-      default: n13 = 1'b0;
+    case (v_req_e_tag)
+      2'd0: w_13 = 1'b0;
+      2'd1: w_13 = 1'b0;
+      2'd2: w_13 = 1'b1;
+      default: w_13 = 1'b0;
     endcase
   end
 
   always @* begin
-    case (req_e_tag)
-      2'd2: n14 = d;
-      default: n14 = 8'd0;
+    case (v_req_e_tag)
+      2'd2: w_14 = v_d;
+      default: w_14 = 8'd0;
     endcase
   end
 
-  assign is_store = n13;
-  assign page = n12;
-  assign data = n14;
+  assign is_store = w_13;
+  assign page = w_12;
+  assign data = w_14;
 
 endmodule

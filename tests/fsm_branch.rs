@@ -49,14 +49,14 @@ fn each_arm_gets_its_own_state_and_both_rejoin() {
     let v = compile(RW);
 
     // Three states: the command wait, the write path, the read path.
-    assert!(v.contains("wire in_s0 = state == 2'd0;"), "{}", v);
-    assert!(v.contains("wire in_s1 = state == 2'd1;"), "{}", v);
-    assert!(v.contains("wire in_s2 = state == 2'd2;"), "{}", v);
+    assert!(v.contains("wire v_in_s0 = v_state == 2'd0;"), "{}", v);
+    assert!(v.contains("wire v_in_s1 = v_state == 2'd1;"), "{}", v);
+    assert!(v.contains("wire v_in_s2 = v_state == 2'd2;"), "{}", v);
 
     // State 0 forks; both arms come back to 0.
-    assert!(v.contains("fire_s0 ? (branch_s0 ? 2'd1 : 2'd2)"), "{}", v);
-    assert!(v.contains("fire_s1 ? 2'd0"), "{}", v);
-    assert!(v.contains("fire_s2 ? 2'd0"), "{}", v);
+    assert!(v.contains("v_fire_s0 ? (v_branch_s0 ? 2'd1 : 2'd2)"), "{}", v);
+    assert!(v.contains("v_fire_s1 ? 2'd0"), "{}", v);
+    assert!(v.contains("v_fire_s2 ? 2'd0"), "{}", v);
 }
 
 #[test]
@@ -66,8 +66,8 @@ fn a_branch_on_a_just_received_value_costs_no_extra_cycle() {
     // the post scope of a barrier state buys, and without it every command
     // decode would cost a cycle it does not need.
     let v = compile(RW);
-    assert!(v.contains("wire branch_s0 = cmd_item[0];"), "{}", v);
-    assert!(!v.contains("branch_s0 = c_r"), "{}", v);
+    assert!(v.contains("wire v_branch_s0 = v_cmd_item[0];"), "{}", v);
+    assert!(!v.contains("v_branch_s0 = v_c_r"), "{}", v);
 }
 
 #[test]
@@ -75,7 +75,7 @@ fn only_the_arm_that_ran_writes_the_register() {
     // `cell` is assigned on the write path only, so the write path firing is
     // the only thing that may change it.
     let v = compile(RW);
-    assert!(v.contains("cell_ <= (fire_s1 ? din_item : cell_);"), "{}", v);
+    assert!(v.contains("v_cell <= (v_fire_s1 ? v_din_item : v_cell);"), "{}", v);
 }
 
 #[test]
@@ -83,9 +83,9 @@ fn each_pipe_is_only_ready_in_the_state_that_waits_on_it() {
     // The bug this prevents is a process that accepts an item it is not ready
     // to handle, which shows up much later as a dropped transfer.
     let v = compile(RW);
-    assert!(v.contains("wire fire_s0 = in_s0 & (!cmd_empty);"), "{}", v);
-    assert!(v.contains("wire fire_s1 = in_s1 & (!din_empty);"), "{}", v);
-    assert!(v.contains("wire fire_s2 = in_s2 & (!dout_full);"), "{}", v);
+    assert!(v.contains("wire v_fire_s0 = v_in_s0 & (!v_cmd_empty);"), "{}", v);
+    assert!(v.contains("wire v_fire_s1 = v_in_s1 & (!v_din_empty);"), "{}", v);
+    assert!(v.contains("wire v_fire_s2 = v_in_s2 & (!v_dout_full);"), "{}", v);
 }
 
 #[test]
@@ -102,7 +102,7 @@ fn a_var_changes_only_when_its_state_fires() {
         "    seen = seen + 32'd1\n",
         "    @send(dst, a + seen)\n",
     ));
-    assert!(v.contains("seen <= (fire_s0 ? (seen + 32'd1) : seen);"), "{}", v);
+    assert!(v.contains("v_seen <= (v_fire_s0 ? (v_seen + 32'd1) : v_seen);"), "{}", v);
 }
 
 #[test]
@@ -120,10 +120,10 @@ fn an_arm_with_work_and_no_wait_gets_a_state_of_its_own() {
         "    else\n",
         "      n = n + 32'd1\n",
     ));
-    assert!(v.contains("wire in_s2 = state == 2'd2;"), "{}", v);
+    assert!(v.contains("wire v_in_s2 = v_state == 2'd2;"), "{}", v);
     // It has no barrier, so it advances the cycle it is entered.
-    assert!(v.contains("in_s2 ? 2'd0"), "{}", v);
-    assert!(v.contains("n <= (in_s2 ? (n + 32'd1) : n);"), "{}", v);
+    assert!(v.contains("v_in_s2 ? 2'd0"), "{}", v);
+    assert!(v.contains("v_n <= (v_in_s2 ? (v_n + 32'd1) : v_n);"), "{}", v);
 }
 
 #[test]
@@ -136,7 +136,7 @@ fn an_empty_else_falls_straight_through() {
         "    @send(dst, 32'd0)\n",
     ));
     assert!(v.contains("module p ("), "{}", v);
-    assert!(v.contains("wire fire_s1 ="), "{}", v);
+    assert!(v.contains("wire v_fire_s1 ="), "{}", v);
 }
 
 #[test]
@@ -153,11 +153,11 @@ fn conditionals_nest() {
         "    else\n",
         "      @send(dst, 32'd1)\n",
     ));
-    assert!(v.contains("wire branch_s0 ="), "{}", v);
-    assert!(v.contains("wire branch_s1 ="), "{}", v);
+    assert!(v.contains("wire v_branch_s0 ="), "{}", v);
+    assert!(v.contains("wire v_branch_s1 ="), "{}", v);
     // The inner branch is decided a cycle after the receive, so it reads the
     // registered copy rather than the port.
-    assert!(v.contains("branch_s1 = a_r[1]"), "{}", v);
+    assert!(v.contains("v_branch_s1 = v_a_r[1]"), "{}", v);
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn a_value_received_on_one_arm_can_be_read_after_the_join() {
     ));
     // `x` is defined on both arms and read after each, so it is one register
     // written by whichever arm fired.
-    assert!(v.contains("reg [31:0] x_r;"), "{}", v);
+    assert!(v.contains("reg [31:0] v_x_r;"), "{}", v);
     assert!(v.contains("a_data"), "{}", v);
     assert!(v.contains("b_data"), "{}", v);
 }
@@ -192,8 +192,8 @@ fn a_body_that_runs_once_still_reaches_its_terminal_state_from_either_arm() {
     ));
     // State 3 is the terminal one: not a state of the program, so nothing
     // drives a handshake in it and the machine parks.
-    assert!(v.contains("fire_s1 ? 2'd3"), "{}", v);
-    assert!(v.contains("fire_s2 ? 2'd3"), "{}", v);
+    assert!(v.contains("v_fire_s1 ? 2'd3"), "{}", v);
+    assert!(v.contains("v_fire_s2 ? 2'd3"), "{}", v);
 }
 
 #[test]
@@ -206,8 +206,8 @@ fn a_linear_loop_is_scheduled_exactly_as_before() {
         "    let b = @rcv(src)\n",
         "    @send(dst, a + b)\n",
     ));
-    assert!(v.contains("fire_s0 ? 2'd1 : (fire_s1 ? 2'd2 : (fire_s2 ? 2'd0"), "{}", v);
-    assert!(!v.contains("branch_s"), "{}", v);
+    assert!(v.contains("v_fire_s0 ? 2'd1 : (v_fire_s1 ? 2'd2 : (v_fire_s2 ? 2'd0"), "{}", v);
+    assert!(!v.contains("v_branch_s"), "{}", v);
 }
 
 #[test]
@@ -287,7 +287,7 @@ fn the_next_state_is_a_case_over_the_tag() {
     // A `case`, not a chain of comparisons. The same measurement that made a
     // combinational `match` a `case` applies here: a ternary chain is a
     // priority structure and synthesis has to honour the priority.
-    assert!(v.contains("case (sel_s0)"), "{}", v);
+    assert!(v.contains("case (v_sel_s0)"), "{}", v);
     assert!(v.contains("2'd0: "), "{}", v);
     assert!(v.contains("2'd1: "), "{}", v);
     assert!(v.contains("2'd2: "), "{}", v);
@@ -299,7 +299,7 @@ fn an_arm_selects_on_the_tag_and_not_the_whole_value() {
     // The payload differs from one item to the next, so comparing the whole
     // value would mean no arm ever fired. Two bits of tag above eight of
     // payload.
-    assert!(v.contains("sel_s0 = cmd_item[9:8]"), "{}", v);
+    assert!(v.contains("v_sel_s0 = v_cmd_item[9:8]"), "{}", v);
 }
 
 #[test]
@@ -307,15 +307,15 @@ fn a_matched_payload_survives_into_the_states_of_its_arm() {
     let v = compile(DISPATCH);
     // `a` is bound where the arm is chosen and read two states later, so it
     // crosses and gets a register like any other such binding.
-    assert!(v.contains("a_r"), "{}", v);
-    assert!(v.contains("a_r <= (fire_s0 ?"), "{}", v);
+    assert!(v.contains("v_a_r"), "{}", v);
+    assert!(v.contains("v_a_r <= (v_fire_s0 ?"), "{}", v);
 }
 
 #[test]
 fn break_in_an_arm_stops_the_process() {
     let v = compile(DISPATCH);
     // Five states plus the terminal one, which is where `.Halt` goes.
-    assert!(v.contains("default: n") && v.contains("3'd5"), "{}", v);
+    assert!(v.contains("default: w_") && v.contains("3'd5"), "{}", v);
 }
 
 #[test]
@@ -430,9 +430,9 @@ fn a_try_send_does_not_make_its_state_wait() {
     // state 0 fires on the INPUT's handshake alone, so a sink that is not
     // ready does not hold the state.
     let v = compile(MULW);
-    assert!(v.contains("wire fire_s0 = in_s0 & (!uops_empty);"), "{}", v);
+    assert!(v.contains("wire v_fire_s0 = v_in_s0 & (!v_uops_empty);"), "{}", v);
     // The shared availability expression can have a wire after folding.
-    assert!(v.contains("wire fire_s1 = in_s1 & ") && v.contains("!wb_full"), "{}", v);
+    assert!(v.contains("wire v_fire_s1 = v_in_s1 & ") && v.contains("!v_wb_full"), "{}", v);
 }
 
 #[test]
@@ -440,26 +440,26 @@ fn the_two_cycle_path_refuses_new_work_while_it_finishes() {
     // What the shape is for. `uops_ready` is the receiving state and nothing
     // else, so the second writeback cannot be overtaken by the next item.
     let v = compile(MULW);
-    assert!(v.contains("wire fire_s0 = in_s0 & (!uops_empty);"), "{}", v);
+    assert!(v.contains("wire v_fire_s0 = v_in_s0 & (!v_uops_empty);"), "{}", v);
 }
 
 #[test]
 fn a_pipe_offered_in_two_states_is_valid_in_both_and_muxed_by_state() {
     let v = compile(MULW);
-    // `fire_s0`, not `in_s0`: the offer is made in the cycle the item
+    // `v_fire_s0`, not `v_in_s0`: the offer is made in the cycle the item
     // arrives, so a packet computed from data that is not there is never
     // published.
     // The nonblocking state only pushes if this output also has room.
     assert!(
-        v.contains("wire wb_take = fire_s1 | wb_xfer_s0;")
-            && v.contains("wire wb_xfer_s0 = fire_s0 & ")
-            && v.contains("!wb_full"),
+        v.contains("wire v_wb_take = v_fire_s1 | v_wb_xfer_s0;")
+            && v.contains("wire v_wb_xfer_s0 = v_fire_s0 & ")
+            && v.contains("!v_wb_full"),
         "{}",
         v
     );
     // The value is PUSHED into an entry rather than muxed onto the wire.
-    assert!(v.contains("wb_e0 <= "), "{}", v);
-    assert!(v.contains("assign wb_data = {wb_e1, wb_e0};"), "{}", v);
+    assert!(v.contains("v_wb_e0 <= "), "{}", v);
+    assert!(v.contains("assign wb_data = {v_wb_e1, v_wb_e0};"), "{}", v);
 }
 
 #[test]
@@ -490,8 +490,8 @@ fn the_branch_still_costs_no_extra_cycle() {
     // The offer did not push the branch into a state of its own: it is decided
     // in the cycle the item arrives, as fsm_branch's other tests require.
     let v = compile(MULW);
-    assert!(v.contains("wire branch_s0 = uops_item[0];"), "{}", v);
-    assert!(v.contains("state <= ((fire_s0 | fire_s1) ? (fire_s0 ? branch_s0"), "{}", v);
+    assert!(v.contains("wire v_branch_s0 = v_uops_item[0];"), "{}", v);
+    assert!(v.contains("v_state <= ((v_fire_s0 | v_fire_s1) ? (v_fire_s0 ? v_branch_s0"), "{}", v);
 }
 
 #[test]
@@ -515,8 +515,8 @@ fn a_try_rcv_samples_without_waiting() {
 ",
     ));
     // The send is what the state waits on; the sample is not.
-    assert!(v.contains("!dst_full"), "{}", v);
-    assert!(v.contains("wire fire_s0"), "{}", v);
+    assert!(v.contains("!v_dst_full"), "{}", v);
+    assert!(v.contains("wire v_fire_s0"), "{}", v);
 }
 
 #[test]
@@ -533,7 +533,7 @@ fn a_body_with_no_blocking_operation_still_takes_them() {
 ",
     ));
     assert!(!v.contains("state"), "{}", v);
-    assert!(v.contains("assign o_wsalt = o_wsalt_q;"), "{}", v);
+    assert!(v.contains("assign o_wsalt = v_o_wsalt_q;"), "{}", v);
 }
 
 // ---- nested loops ---------------------------------------------------------
@@ -563,9 +563,9 @@ fn a_nested_loop_comes_back_to_its_own_entry() {
     // s0 receives the command, s1 receives an item and branches, s2 is the
     // send after the loop and s3 the send inside it. The inner send goes back
     // to s1 -- the loop's own entry, not to the top of the process.
-    assert!(v.contains("fire_s3 ? 2'd1"), "the back edge is missing:\n{}", v);
+    assert!(v.contains("v_fire_s3 ? 2'd1"), "the back edge is missing:\n{}", v);
     // And `break` leaves the inner loop for the statement after it.
-    assert!(v.contains("branch_s1 ? 2'd2"), "{}", v);
+    assert!(v.contains("v_branch_s1 ? 2'd2"), "{}", v);
 }
 
 #[test]
@@ -590,12 +590,12 @@ fn break_leaves_the_innermost_loop_only() {
     ));
     // Six states and a terminal seventh. The outermost `break` is the only one
     // that stops the process; the other two land on the send after their loop.
-    assert!(v.contains("branch_s0 ? 3'd6"), "the outer break does not halt:\n{}", v);
-    assert!(v.contains("branch_s1 ? 3'd2"), "{}", v);
-    assert!(v.contains("branch_s3 ? 3'd4"), "{}", v);
+    assert!(v.contains("v_branch_s0 ? 3'd6"), "the outer break does not halt:\n{}", v);
+    assert!(v.contains("v_branch_s1 ? 3'd2"), "{}", v);
+    assert!(v.contains("v_branch_s3 ? 3'd4"), "{}", v);
     // Each inner loop returns to its own head.
-    assert!(v.contains("fire_s4 ? 3'd1"), "{}", v);
-    assert!(v.contains("fire_s5 ? 3'd3"), "{}", v);
+    assert!(v.contains("v_fire_s4 ? 3'd1"), "{}", v);
+    assert!(v.contains("v_fire_s5 ? 3'd3"), "{}", v);
 }
 
 #[test]
@@ -617,8 +617,8 @@ fn a_loop_with_no_wait_still_counts() {
     ));
     // The counting state is entered and left on its own branch, and the
     // increment happens there rather than in the state that received.
-    assert!(v.contains("in_s1 ? (branch_s1 ? 2'd2 : 2'd1)"), "{}", v);
-    assert!(v.contains("n <= (in_s1 ?"), "{}", v);
+    assert!(v.contains("v_in_s1 ? (v_branch_s1 ? 2'd2 : 2'd1)"), "{}", v);
+    assert!(v.contains("v_n <= (v_in_s1 ?"), "{}", v);
 }
 
 #[test]
@@ -640,9 +640,9 @@ fn a_loop_entry_is_not_absorbed_by_the_state_above_it() {
         "    @send(o, x)\n",
     ));
     // Three states: receive, spin, send. The spin has its own.
-    assert!(v.contains("in_s1"), "{}", v);
-    assert!(v.contains("branch_s1"), "{}", v);
-    assert!(!v.contains("branch_s0"), "the loop head was absorbed:\n{}", v);
+    assert!(v.contains("v_in_s1"), "{}", v);
+    assert!(v.contains("v_branch_s1"), "{}", v);
+    assert!(!v.contains("v_branch_s0"), "the loop head was absorbed:\n{}", v);
 }
 
 #[test]

@@ -345,9 +345,9 @@ fn a_receive_and_a_drop_in_disjoint_arms_take_once_per_item() {
 #[test]
 fn a_later_stage_takes_on_its_own_validity_and_shift() {
     let v = compile(SIDEBAND);
-    assert!(v.contains("wire b_take = (v0 & shift1) & b_present;"), "{}", v);
+    assert!(v.contains("wire v_b_take = (v_v0 & v_shift1) & v_b_present;"), "{}", v);
     // The head is not paced by an input a later stage owns.
-    assert!(v.contains("wire take = src_present & shift0;"), "{}", v);
+    assert!(v.contains("wire v_take = v_src_present & v_shift0;"), "{}", v);
 }
 
 #[test]
@@ -362,11 +362,11 @@ fn a_conditional_take_is_narrowed_by_its_condition() {
         "    t = y\n",
         "  @send(o, t)\n",
     ));
-    let take = v.lines().find(|l| l.contains("wire b_take = ")).unwrap_or_else(|| panic!("{}", v));
-    assert!(take.contains("v0 & shift1"), "{}", take);
-    assert!(take.contains("b_present"), "{}", take);
+    let take = v.lines().find(|l| l.contains("wire v_b_take = ")).unwrap_or_else(|| panic!("{}", v));
+    assert!(take.contains("v_v0 & v_shift1"), "{}", take);
+    assert!(take.contains("v_b_present"), "{}", take);
     // Three terms: the stage moving, the pipe offering, and the arm.
-    assert!(take.contains("(b_present & "), "the arm's condition is in the take: {}", take);
+    assert!(take.contains("(v_b_present & "), "the arm's condition is in the take: {}", take);
 }
 
 #[test]
@@ -380,7 +380,7 @@ fn a_peek_reuses_the_present_bit_rather_than_comparing_again() {
         "    @drop(b)\n",
         "  @send(o, x)\n",
     ));
-    assert_eq!(v.matches("wire b_empty").count(), 1, "{}", v);
+    assert_eq!(v.matches("wire v_b_empty").count(), 1, "{}", v);
 }
 
 // ---- the graph -------------------------------------------------------------

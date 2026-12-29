@@ -16,44 +16,44 @@ module scale (
     output [63:0] dst_data
 );
 
-  reg v0;
-  reg [1:0] src_rsalt_q;
-  reg [31:0] dst_e0;
-  reg [31:0] dst_e1;
-  reg [1:0] dst_wsalt_q;
-  reg [31:0] x_s1;
+  reg v_v0;
+  reg [1:0] v_src_rsalt_q;
+  reg [31:0] v_dst_e0;
+  reg [31:0] v_dst_e1;
+  reg [1:0] v_dst_wsalt_q;
+  reg [31:0] v_x_s1;
 
-  wire dst_full = dst_wsalt_q == (~dst_rsalt);
-  wire shift1 = !dst_full;
-  wire src_ridx = src_rsalt_q[0] ^ src_rsalt_q[1];
-  wire [31:0] src_item = src_ridx ? src_data[63:32] : src_data[31:0];
-  wire [31:0] doubled = x_s1 + x_s1;
-  wire shift0 = (!v0) | shift1;
-  wire src_empty = src_wsalt == src_rsalt_q;
-  wire src_present = !src_empty;
-  wire push = shift1 & v0;
-  wire dst_widx = dst_wsalt_q[0] ^ dst_wsalt_q[1];
-  wire take = src_present & shift0;
+  wire v_dst_full = v_dst_wsalt_q == (~dst_rsalt);
+  wire v_shift1 = !v_dst_full;
+  wire v_src_ridx = v_src_rsalt_q[0] ^ v_src_rsalt_q[1];
+  wire [31:0] v_src_item = v_src_ridx ? src_data[63:32] : src_data[31:0];
+  wire [31:0] v_doubled = v_x_s1 + v_x_s1;
+  wire v_shift0 = (!v_v0) | v_shift1;
+  wire v_src_empty = src_wsalt == v_src_rsalt_q;
+  wire v_src_present = !v_src_empty;
+  wire v_push = v_shift1 & v_v0;
+  wire v_dst_widx = v_dst_wsalt_q[0] ^ v_dst_wsalt_q[1];
+  wire v_take = v_src_present & v_shift0;
 
-  assign dst_data = {dst_e1, dst_e0};
-  assign dst_wsalt = dst_wsalt_q;
-  assign src_rsalt = src_rsalt_q;
+  assign dst_data = {v_dst_e1, v_dst_e0};
+  assign dst_wsalt = v_dst_wsalt_q;
+  assign src_rsalt = v_src_rsalt_q;
 
   always @(posedge clk) begin
     if (!rst_n) begin
-      v0 <= 1'b0;
-      src_rsalt_q <= 2'd0;
-      dst_e0 <= 32'd0;
-      dst_e1 <= 32'd0;
-      dst_wsalt_q <= 2'd0;
-      x_s1 <= 32'd0;
+      v_v0 <= 1'b0;
+      v_src_rsalt_q <= 2'd0;
+      v_dst_e0 <= 32'd0;
+      v_dst_e1 <= 32'd0;
+      v_dst_wsalt_q <= 2'd0;
+      v_x_s1 <= 32'd0;
     end else begin
-      v0 <= (shift0 ? src_present : v0);
-      src_rsalt_q <= (take ? (src_rsalt_q ^ (src_ridx ? 2'd2 : 2'd1)) : src_rsalt_q);
-      dst_e0 <= ((push & (!dst_widx)) ? doubled : dst_e0);
-      dst_e1 <= ((push & dst_widx) ? doubled : dst_e1);
-      dst_wsalt_q <= (push ? (dst_wsalt_q ^ (dst_widx ? 2'd2 : 2'd1)) : dst_wsalt_q);
-      x_s1 <= (shift0 ? src_item : x_s1);
+      v_v0 <= (v_shift0 ? v_src_present : v_v0);
+      v_src_rsalt_q <= (v_take ? (v_src_rsalt_q ^ (v_src_ridx ? 2'd2 : 2'd1)) : v_src_rsalt_q);
+      v_dst_e0 <= ((v_push & (!v_dst_widx)) ? v_doubled : v_dst_e0);
+      v_dst_e1 <= ((v_push & v_dst_widx) ? v_doubled : v_dst_e1);
+      v_dst_wsalt_q <= (v_push ? (v_dst_wsalt_q ^ (v_dst_widx ? 2'd2 : 2'd1)) : v_dst_wsalt_q);
+      v_x_s1 <= (v_shift0 ? v_src_item : v_x_s1);
     end
   end
 
@@ -70,23 +70,23 @@ module ddl_salt_to_wport_32 (
     output [31:0] data_write_in
 );
 
-  reg [1:0] rsalt_q;
+  reg [1:0] v_rsalt_q;
 
-  wire i_empty = i_wsalt == rsalt_q;
-  wire has_item = !i_empty;
-  wire i_ridx = rsalt_q[0] ^ rsalt_q[1];
-  wire [31:0] i_item = i_ridx ? i_data[63:32] : i_data[31:0];
-  wire take = has_item & can_receive;
+  wire v_i_empty = i_wsalt == v_rsalt_q;
+  wire v_has_item = !v_i_empty;
+  wire v_i_ridx = v_rsalt_q[0] ^ v_rsalt_q[1];
+  wire [31:0] v_i_item = v_i_ridx ? i_data[63:32] : i_data[31:0];
+  wire v_take = v_has_item & can_receive;
 
-  assign data_write_in = i_item;
-  assign receive_en = take;
-  assign i_rsalt = rsalt_q;
+  assign data_write_in = v_i_item;
+  assign receive_en = v_take;
+  assign i_rsalt = v_rsalt_q;
 
   always @(posedge clk) begin
     if (!rst_n) begin
-      rsalt_q <= 2'd0;
+      v_rsalt_q <= 2'd0;
     end else begin
-      rsalt_q <= (take ? (rsalt_q ^ (i_ridx ? 2'd2 : 2'd1)) : rsalt_q);
+      v_rsalt_q <= (v_take ? (v_rsalt_q ^ (v_i_ridx ? 2'd2 : 2'd1)) : v_rsalt_q);
     end
   end
 
@@ -106,51 +106,51 @@ module ddl_merge_2x32 (
     output [63:0] o_data
 );
 
-  reg [1:0] i0_rsalt_q;
-  reg [1:0] i1_rsalt_q;
-  reg [31:0] o_e0;
-  reg [31:0] o_e1;
-  reg [1:0] o_wsalt_q;
-  reg turn;
+  reg [1:0] v_i0_rsalt_q;
+  reg [1:0] v_i1_rsalt_q;
+  reg [31:0] v_o_e0;
+  reg [31:0] v_o_e1;
+  reg [1:0] v_o_wsalt_q;
+  reg v_turn;
 
-  wire o_widx = o_wsalt_q[0] ^ o_wsalt_q[1];
-  wire o_full = o_wsalt_q == (~o_rsalt);
-  wire room = !o_full;
-  wire i0_empty = i0_wsalt == i0_rsalt_q;
-  wire i0_offered = !i0_empty;
-  wire i0_ridx = i0_rsalt_q[0] ^ i0_rsalt_q[1];
-  wire [31:0] i0_item = i0_ridx ? i0_data[63:32] : i0_data[31:0];
-  wire i1_empty = i1_wsalt == i1_rsalt_q;
-  wire i1_offered = !i1_empty;
-  wire i1_ridx = i1_rsalt_q[0] ^ i1_rsalt_q[1];
-  wire [31:0] i1_item = i1_ridx ? i1_data[63:32] : i1_data[31:0];
-  wire grant0 = i0_offered & ((turn == 1'b0) | ((turn == 1'b1) & (!i1_offered)));
-  wire grant1 = i1_offered & (((turn == 1'b0) & (!i0_offered)) | (turn == 1'b1));
-  wire push = (grant0 | grant1) & room;
-  wire [31:0] item = grant1 ? i1_item : i0_item;
-  wire take0 = grant0 & push;
-  wire take1 = grant1 & push;
+  wire v_o_widx = v_o_wsalt_q[0] ^ v_o_wsalt_q[1];
+  wire v_o_full = v_o_wsalt_q == (~o_rsalt);
+  wire v_room = !v_o_full;
+  wire v_i0_empty = i0_wsalt == v_i0_rsalt_q;
+  wire v_i0_offered = !v_i0_empty;
+  wire v_i0_ridx = v_i0_rsalt_q[0] ^ v_i0_rsalt_q[1];
+  wire [31:0] v_i0_item = v_i0_ridx ? i0_data[63:32] : i0_data[31:0];
+  wire v_i1_empty = i1_wsalt == v_i1_rsalt_q;
+  wire v_i1_offered = !v_i1_empty;
+  wire v_i1_ridx = v_i1_rsalt_q[0] ^ v_i1_rsalt_q[1];
+  wire [31:0] v_i1_item = v_i1_ridx ? i1_data[63:32] : i1_data[31:0];
+  wire v_grant0 = v_i0_offered & ((v_turn == 1'b0) | ((v_turn == 1'b1) & (!v_i1_offered)));
+  wire v_grant1 = v_i1_offered & (((v_turn == 1'b0) & (!v_i0_offered)) | (v_turn == 1'b1));
+  wire v_push = (v_grant0 | v_grant1) & v_room;
+  wire [31:0] v_item = v_grant1 ? v_i1_item : v_i0_item;
+  wire v_take0 = v_grant0 & v_push;
+  wire v_take1 = v_grant1 & v_push;
 
-  assign o_data = {o_e1, o_e0};
-  assign o_wsalt = o_wsalt_q;
-  assign i0_rsalt = i0_rsalt_q;
-  assign i1_rsalt = i1_rsalt_q;
+  assign o_data = {v_o_e1, v_o_e0};
+  assign o_wsalt = v_o_wsalt_q;
+  assign i0_rsalt = v_i0_rsalt_q;
+  assign i1_rsalt = v_i1_rsalt_q;
 
   always @(posedge clk) begin
     if (!rst_n) begin
-      i0_rsalt_q <= 2'd0;
-      i1_rsalt_q <= 2'd0;
-      o_e0 <= 32'd0;
-      o_e1 <= 32'd0;
-      o_wsalt_q <= 2'd0;
-      turn <= 1'b0;
+      v_i0_rsalt_q <= 2'd0;
+      v_i1_rsalt_q <= 2'd0;
+      v_o_e0 <= 32'd0;
+      v_o_e1 <= 32'd0;
+      v_o_wsalt_q <= 2'd0;
+      v_turn <= 1'b0;
     end else begin
-      i0_rsalt_q <= (take0 ? (i0_rsalt_q ^ (i0_ridx ? 2'd2 : 2'd1)) : i0_rsalt_q);
-      i1_rsalt_q <= (take1 ? (i1_rsalt_q ^ (i1_ridx ? 2'd2 : 2'd1)) : i1_rsalt_q);
-      o_e0 <= ((push & (!o_widx)) ? item : o_e0);
-      o_e1 <= ((push & o_widx) ? item : o_e1);
-      o_wsalt_q <= (push ? (o_wsalt_q ^ (o_widx ? 2'd2 : 2'd1)) : o_wsalt_q);
-      turn <= ((grant1 & room) ? 1'b0 : ((grant0 & room) ? 1'b1 : turn));
+      v_i0_rsalt_q <= (v_take0 ? (v_i0_rsalt_q ^ (v_i0_ridx ? 2'd2 : 2'd1)) : v_i0_rsalt_q);
+      v_i1_rsalt_q <= (v_take1 ? (v_i1_rsalt_q ^ (v_i1_ridx ? 2'd2 : 2'd1)) : v_i1_rsalt_q);
+      v_o_e0 <= ((v_push & (!v_o_widx)) ? v_item : v_o_e0);
+      v_o_e1 <= ((v_push & v_o_widx) ? v_item : v_o_e1);
+      v_o_wsalt_q <= (v_push ? (v_o_wsalt_q ^ (v_o_widx ? 2'd2 : 2'd1)) : v_o_wsalt_q);
+      v_turn <= ((v_grant1 & v_room) ? 1'b0 : ((v_grant0 & v_room) ? 1'b1 : v_turn));
     end
   end
 
@@ -170,47 +170,47 @@ module ddl_split_2x32 (
     output [63:0] o1_data
 );
 
-  reg [1:0] i_rsalt_q;
-  reg [31:0] o0_e0;
-  reg [31:0] o0_e1;
-  reg [1:0] o0_wsalt_q;
-  reg [31:0] o1_e0;
-  reg [31:0] o1_e1;
-  reg [1:0] o1_wsalt_q;
+  reg [1:0] v_i_rsalt_q;
+  reg [31:0] v_o0_e0;
+  reg [31:0] v_o0_e1;
+  reg [1:0] v_o0_wsalt_q;
+  reg [31:0] v_o1_e0;
+  reg [31:0] v_o1_e1;
+  reg [1:0] v_o1_wsalt_q;
 
-  wire i_empty = i_wsalt == i_rsalt_q;
-  wire i_ridx = i_rsalt_q[0] ^ i_rsalt_q[1];
-  wire [31:0] i_item = i_ridx ? i_data[63:32] : i_data[31:0];
-  wire o0_widx = o0_wsalt_q[0] ^ o0_wsalt_q[1];
-  wire o0_full = o0_wsalt_q == (~o0_rsalt);
-  wire o1_widx = o1_wsalt_q[0] ^ o1_wsalt_q[1];
-  wire o1_full = o1_wsalt_q == (~o1_rsalt);
-  wire all_room = (!o0_full) & (!o1_full);
-  wire take = (!i_empty) & all_room;
+  wire v_i_empty = i_wsalt == v_i_rsalt_q;
+  wire v_i_ridx = v_i_rsalt_q[0] ^ v_i_rsalt_q[1];
+  wire [31:0] v_i_item = v_i_ridx ? i_data[63:32] : i_data[31:0];
+  wire v_o0_widx = v_o0_wsalt_q[0] ^ v_o0_wsalt_q[1];
+  wire v_o0_full = v_o0_wsalt_q == (~o0_rsalt);
+  wire v_o1_widx = v_o1_wsalt_q[0] ^ v_o1_wsalt_q[1];
+  wire v_o1_full = v_o1_wsalt_q == (~o1_rsalt);
+  wire v_all_room = (!v_o0_full) & (!v_o1_full);
+  wire v_take = (!v_i_empty) & v_all_room;
 
-  assign o0_data = {o0_e1, o0_e0};
-  assign o0_wsalt = o0_wsalt_q;
-  assign o1_data = {o1_e1, o1_e0};
-  assign o1_wsalt = o1_wsalt_q;
-  assign i_rsalt = i_rsalt_q;
+  assign o0_data = {v_o0_e1, v_o0_e0};
+  assign o0_wsalt = v_o0_wsalt_q;
+  assign o1_data = {v_o1_e1, v_o1_e0};
+  assign o1_wsalt = v_o1_wsalt_q;
+  assign i_rsalt = v_i_rsalt_q;
 
   always @(posedge clk) begin
     if (!rst_n) begin
-      i_rsalt_q <= 2'd0;
-      o0_e0 <= 32'd0;
-      o0_e1 <= 32'd0;
-      o0_wsalt_q <= 2'd0;
-      o1_e0 <= 32'd0;
-      o1_e1 <= 32'd0;
-      o1_wsalt_q <= 2'd0;
+      v_i_rsalt_q <= 2'd0;
+      v_o0_e0 <= 32'd0;
+      v_o0_e1 <= 32'd0;
+      v_o0_wsalt_q <= 2'd0;
+      v_o1_e0 <= 32'd0;
+      v_o1_e1 <= 32'd0;
+      v_o1_wsalt_q <= 2'd0;
     end else begin
-      i_rsalt_q <= (take ? (i_rsalt_q ^ (i_ridx ? 2'd2 : 2'd1)) : i_rsalt_q);
-      o0_e0 <= ((take & (!o0_widx)) ? i_item : o0_e0);
-      o0_e1 <= ((take & o0_widx) ? i_item : o0_e1);
-      o0_wsalt_q <= (take ? (o0_wsalt_q ^ (o0_widx ? 2'd2 : 2'd1)) : o0_wsalt_q);
-      o1_e0 <= ((take & (!o1_widx)) ? i_item : o1_e0);
-      o1_e1 <= ((take & o1_widx) ? i_item : o1_e1);
-      o1_wsalt_q <= (take ? (o1_wsalt_q ^ (o1_widx ? 2'd2 : 2'd1)) : o1_wsalt_q);
+      v_i_rsalt_q <= (v_take ? (v_i_rsalt_q ^ (v_i_ridx ? 2'd2 : 2'd1)) : v_i_rsalt_q);
+      v_o0_e0 <= ((v_take & (!v_o0_widx)) ? v_i_item : v_o0_e0);
+      v_o0_e1 <= ((v_take & v_o0_widx) ? v_i_item : v_o0_e1);
+      v_o0_wsalt_q <= (v_take ? (v_o0_wsalt_q ^ (v_o0_widx ? 2'd2 : 2'd1)) : v_o0_wsalt_q);
+      v_o1_e0 <= ((v_take & (!v_o1_widx)) ? v_i_item : v_o1_e0);
+      v_o1_e1 <= ((v_take & v_o1_widx) ? v_i_item : v_o1_e1);
+      v_o1_wsalt_q <= (v_take ? (v_o1_wsalt_q ^ (v_o1_widx ? 2'd2 : 2'd1)) : v_o1_wsalt_q);
     end
   end
 
@@ -314,28 +314,28 @@ module ddl_wport_to_salt_32 (
     input  [31:0] data_write_in
 );
 
-  reg [31:0] o_e0;
-  reg [31:0] o_e1;
-  reg [1:0] o_wsalt_q;
+  reg [31:0] v_o_e0;
+  reg [31:0] v_o_e1;
+  reg [1:0] v_o_wsalt_q;
 
-  wire o_widx = o_wsalt_q[0] ^ o_wsalt_q[1];
-  wire o_full = o_wsalt_q == (~o_rsalt);
-  wire room = !o_full;
-  wire push = receive_en & room;
+  wire v_o_widx = v_o_wsalt_q[0] ^ v_o_wsalt_q[1];
+  wire v_o_full = v_o_wsalt_q == (~o_rsalt);
+  wire v_room = !v_o_full;
+  wire v_push = receive_en & v_room;
 
-  assign can_receive = room;
-  assign o_data = {o_e1, o_e0};
-  assign o_wsalt = o_wsalt_q;
+  assign can_receive = v_room;
+  assign o_data = {v_o_e1, v_o_e0};
+  assign o_wsalt = v_o_wsalt_q;
 
   always @(posedge clk) begin
     if (!rst_n) begin
-      o_e0 <= 32'd0;
-      o_e1 <= 32'd0;
-      o_wsalt_q <= 2'd0;
+      v_o_e0 <= 32'd0;
+      v_o_e1 <= 32'd0;
+      v_o_wsalt_q <= 2'd0;
     end else begin
-      o_e0 <= ((push & (!o_widx)) ? data_write_in : o_e0);
-      o_e1 <= ((push & o_widx) ? data_write_in : o_e1);
-      o_wsalt_q <= (push ? (o_wsalt_q ^ (o_widx ? 2'd2 : 2'd1)) : o_wsalt_q);
+      v_o_e0 <= ((v_push & (!v_o_widx)) ? data_write_in : v_o_e0);
+      v_o_e1 <= ((v_push & v_o_widx) ? data_write_in : v_o_e1);
+      v_o_wsalt_q <= (v_push ? (v_o_wsalt_q ^ (v_o_widx ? 2'd2 : 2'd1)) : v_o_wsalt_q);
     end
   end
 
@@ -352,23 +352,23 @@ module ddl_salt_to_rport_32 (
     output [31:0] data_read_out
 );
 
-  reg [1:0] rsalt_q;
+  reg [1:0] v_rsalt_q;
 
-  wire i_empty = i_wsalt == rsalt_q;
-  wire has_item = !i_empty;
-  wire i_ridx = rsalt_q[0] ^ rsalt_q[1];
-  wire [31:0] i_item = i_ridx ? i_data[63:32] : i_data[31:0];
-  wire take = has_item & drop_item;
+  wire v_i_empty = i_wsalt == v_rsalt_q;
+  wire v_has_item = !v_i_empty;
+  wire v_i_ridx = v_rsalt_q[0] ^ v_rsalt_q[1];
+  wire [31:0] v_i_item = v_i_ridx ? i_data[63:32] : i_data[31:0];
+  wire v_take = v_has_item & drop_item;
 
-  assign data_read_out = i_item;
-  assign has_data = has_item;
-  assign i_rsalt = rsalt_q;
+  assign data_read_out = v_i_item;
+  assign has_data = v_has_item;
+  assign i_rsalt = v_rsalt_q;
 
   always @(posedge clk) begin
     if (!rst_n) begin
-      rsalt_q <= 2'd0;
+      v_rsalt_q <= 2'd0;
     end else begin
-      rsalt_q <= (take ? (rsalt_q ^ (i_ridx ? 2'd2 : 2'd1)) : rsalt_q);
+      v_rsalt_q <= (v_take ? (v_rsalt_q ^ (v_i_ridx ? 2'd2 : 2'd1)) : v_rsalt_q);
     end
   end
 

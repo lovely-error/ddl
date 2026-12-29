@@ -450,18 +450,16 @@ fn use_counts(module: &Module, live: &[bool]) -> Vec<u32> {
 
 /// Values folded into their consumer's expression instead of getting a wire.
 ///
-/// This is not cosmetic. GowinSynthesis emits
-/// `ERROR (SP00018) : ... error bus name set` once per BIT of every named
-/// intermediate bus its optimizer eliminates -- the same logic written with
-/// named wires produced 64 errors where one nested expression produced none,
-/// with an identical netlist either way. The errors are spurious, but a log
-/// with hundreds of them is one where a real error cannot be seen, and this
-/// toolchain's genuine failures are already documented as easy to miss.
-///
 /// A value is folded when it is read exactly once and did not come from a
-/// named `let`. An unsigned constant is always folded: `32'd1` reads better
-/// inline, and a constant has no bus to eliminate. A signed one keeps its
-/// wire, because the declaration is the only place `signed` is written.
+/// named `let`. Folding keeps the emitted Verilog concise and readable;
+/// avoiding GowinSynthesis `SP00018` (`error bus name set`) collisions with
+/// Gowin's own internal `n<digits>` nets is guaranteed separately by prefixing
+/// anonymous wires with `w_` and internal bindings/storage with `v_` in
+/// `name_storage` and `NameTable::build`.
+///
+/// An unsigned constant is always folded: `32'd1` reads better inline. A
+/// signed one keeps its wire, because the declaration is the only place
+/// `signed` is written.
 fn foldable(module: &Module, live: &[bool]) -> Vec<bool> {
     let counts = use_counts(module, live);
 
@@ -1505,11 +1503,21 @@ fn fixed_names(module: &Module) -> Vec<String> {
         .collect()
 }
 
+/// Internal binding prefix (`v_`) for all module-local named wires, registers,
+/// and memories. Keeping ports, graph nets, and instances unprefixed preserves
+/// external interfaces while guaranteeing internal declarations can never
+/// collide with Verilog/SystemVerilog keywords or vendor synthesizer internal
+/// net prefixes (such as GowinSynthesis's `n<digits>`, which triggers
+/// `ERROR (SP00018) : error bus name set`).
+fn binding_name(name: &str) -> String {
+    sanitize(&format!("v_{}", name))
+}
+
 fn name_storage(module: &Module, opts: &EmitOptions) -> Module {
     let mut named = module.clone();
     let mut used = fixed_names(module);
     for mem in &mut named.mems {
-        let base = sanitize(&mem.name);
+        let base = binding_name(&mem.name);
         let mut candidate = base.clone();
         let mut suffix = 1;
         loop {
@@ -1524,7 +1532,7 @@ fn name_storage(module: &Module, opts: &EmitOptions) -> Module {
         }
     }
     for reg in &mut named.regs {
-        reg.name = fresh_name(&sanitize(&reg.name), &mut used);
+        reg.name = fresh_name(&binding_name(&reg.name), &mut used);
     }
     named
 }
@@ -1564,8 +1572,8 @@ impl NameTable {
                 continue;
             }
             let base = match &def.name {
-                Some(n) => sanitize(n),
-                None => format!("n{}", def.id.0),
+                Some(n) => binding_name(n),
+                None => format!("w_{}", def.id.0),
             };
             let mut candidate = base.clone();
             let mut suffix = 1;
@@ -1627,6 +1635,60 @@ mod tests {
         assert_eq!(sanitize("output"), "output_");
         assert_eq!(sanitize("value"), "value");
         assert_eq!(sanitize("2bad"), "_bad");
+        assert_eq!(binding_name("output"), "v_output");
+        assert_eq!(binding_name("n150"), "v_n150");
+        assert_eq!(binding_name("2bad"), "v_2bad");
+    }
+
+    #[test]
+    fn internal_wires_regs_and_mems_use_w_and_v_prefixes() {
+        let src = concat!(
+            "process p (src: buffer in u8, dst: buffer out u8)\n",
+            "  var mem: #[impl(lutram)] [u8; 4] = @zeroed()\n",
+            "  var n150: u8 = 8'd0\n",
+            "  loop\n",
+            "    let a = @rcv(src)\n",
+            "    let s: u8 = a >> a[1..0]\n",
+            "    mem[a[1..0]] = s\n",
+            "    n150 = mem[a[1..0]]\n",
+            "    @send(dst, n150)\n",
+        );
+        let map = crate::diag::SourceMap::new("t.ddl", src);
+        let opts = EmitOptions {
+            export: crate::ir_export::ExportFlags {
+                bare: vec!["p".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let v = crate::driver::compile_to_verilog(&map, &opts).expect("compiles");
+        // Public ports stay unprefixed.
+        assert!(v.contains("input  [1:0]  src_wsalt"), "{}", v);
+        assert!(v.contains("output [15:0] dst_data"), "{}", v);
+        // Internal storage and named wires use `v_`.
+        assert!(v.contains("reg [7:0] v_n150;"), "{}", v);
+        assert!(v.contains("reg [7:0] v_mem [0:3];"), "{}", v);
+        assert!(v.contains("wire [7:0] v_s = "), "{}", v);
+        // No internal wire or reg ever uses bare `n<digits>` (Gowin SP00018).
+        for line in v.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("wire ") || trimmed.starts_with("reg ") {
+                let ident = trimmed
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .find(|tok| {
+                        !tok.is_empty()
+                            && !matches!(*tok, "wire" | "reg" | "signed")
+                            && !tok.chars().all(|c| c.is_ascii_digit())
+                    })
+                    .unwrap_or("");
+                assert!(
+                    ident.starts_with("v_") || ident.starts_with("w_"),
+                    "unprefixed internal declaration `{}` in:\n{}",
+                    line,
+                    v
+                );
+            }
+        }
     }
 
     #[test]

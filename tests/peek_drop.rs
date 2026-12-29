@@ -50,9 +50,9 @@ fn present_is_the_offer_and_got_is_the_transfer() {
     // is not accepting they disagree, and that disagreement is what lets a
     // peek see an item before deciding to take it.
     let v = compile(GATE);
-    assert!(v.contains("wire wanted = src_present & (!src_item[0]);"), "{}", v);
-    assert!(v.contains("wire src_take = "), "{}", v);
-    assert!(v.contains("!src_empty"), "{}", v);
+    assert!(v.contains("wire v_wanted = v_src_present & (!v_src_item[0]);"), "{}", v);
+    assert!(v.contains("wire v_src_take = "), "{}", v);
+    assert!(v.contains("!v_src_empty"), "{}", v);
 }
 
 #[test]
@@ -60,8 +60,8 @@ fn a_peek_does_not_spend_the_cycles_one_operation() {
     // GATE peeks and then receives from the same pipe in the same cycle. If
     // the peek counted, this would be "received from more than once".
     let v = compile(GATE);
-    assert!(v.contains("wire src_take = "), "{}", v);
-    assert!(v.contains("!src_empty"), "{}", v);
+    assert!(v.contains("wire v_src_take = "), "{}", v);
+    assert!(v.contains("!v_src_empty"), "{}", v);
 }
 
 #[test]
@@ -85,8 +85,8 @@ fn a_drop_takes_the_item() {
         "    let _s = @try_send(dst, took)\n",
     ));
     // `took` is the transfer, the same answer `@try_rcv` gives.
-    assert!(v.contains("wire src_take = "), "{}", v);
-    assert!(v.contains("!src_empty"), "{}", v);
+    assert!(v.contains("wire v_src_take = "), "{}", v);
+    assert!(v.contains("!v_src_empty"), "{}", v);
 }
 
 #[test]
@@ -155,18 +155,18 @@ fn a_drop_in_a_state_machine_consumes_in_that_state() {
         "    @send(dst, 32'd1)
 ",
     ));
-    assert!(v.contains("reg state"), "{}", v);
+    assert!(v.contains("reg v_state"), "{}", v);
     // The dropping state claims `src`, and only while the branch holds.
     // Only in the cycle the `ctl` receive fires, and only on the branch that
-    // asked for it. `src_take` is the toggle enable -- the salt protocol's
+    // asked for it. `v_src_take` is the toggle enable -- the salt protocol's
     // whole answer to "am I claiming this pipe".
-    let take = v.lines().find(|l| l.contains("wire src_take")).expect("a take");
+    let take = v.lines().find(|l| l.contains("wire v_src_take")).expect("a take");
     assert!(
-        take.contains("src_xfer_s0") && v.contains("wire src_xfer_s0 = fire_s0 & (!src_empty);"),
+        take.contains("v_src_xfer_s0") && v.contains("wire v_src_xfer_s0 = v_fire_s0 & (!v_src_empty);"),
         "{}",
         v
     );
-    assert!(take.contains("ctl_item") || take.contains("branch_s0"), "{}", v);
+    assert!(take.contains("v_ctl_item") || take.contains("v_branch_s0"), "{}", v);
 }
 
 #[test]
@@ -237,7 +237,7 @@ fn a_guarded_receive_takes_ready_down_on_the_other_branch() {
     
     let take = v
         .lines()
-        .find(|l| l.contains("wire src_take"))
+        .find(|l| l.contains("wire v_src_take"))
         .expect("a transfer condition");
     let guard = take
         .trim()
@@ -246,7 +246,7 @@ fn a_guarded_receive_takes_ready_down_on_the_other_branch() {
         .next()
         .unwrap();
     assert!(
-        take.contains("src_xfer") && v.contains(&format!("wire {guard} = !pending;")),
+        take.contains("v_src_xfer") && v.contains(&format!("wire {guard} = !v_pending;")),
         "{}",
         v
     );
@@ -258,7 +258,7 @@ fn an_offer_is_made_on_its_own_branch_and_no_other() {
     // an input having transferred, and a cycle that declined its input to
     // finish a result therefore had nowhere to put it.
     let v = compile(WIDEN);
-    assert!(v.contains("assign dst_wsalt = dst_wsalt_q;"), "{}", v);
+    assert!(v.contains("assign dst_wsalt = v_dst_wsalt_q;"), "{}", v);
     // Anti-vacuous: an UNguarded send offers whenever it is reached, so the
     // guard above is doing something rather than being the default.
     let plain = compile(concat!(
@@ -267,8 +267,8 @@ fn an_offer_is_made_on_its_own_branch_and_no_other() {
         "    let (x, got) = @try_rcv(src)\n",
         "    let _s = @try_send(dst, x)\n",
     ));
-    assert!(plain.contains("wire src_take = !src_empty;"), "{}", plain);
-    assert!(plain.contains("wire dst_push = !dst_full;"), "{}", plain);
+    assert!(plain.contains("wire v_src_take = !v_src_empty;"), "{}", plain);
+    assert!(plain.contains("wire v_dst_push = !v_dst_full;"), "{}", plain);
 }
 
 #[test]

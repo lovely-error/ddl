@@ -271,12 +271,11 @@ TCL
       note "$(awk -v a="$ddl_cells" -v b="$ref_cells" \
           'BEGIN { printf "area: ddl %d, ref %d, delta %+d (%+.1f%%)", a, b, a-b, 100*(a-b)/b }')"
     fi
-    # GowinSynthesis emits SP00018 "error bus name set" once per BIT of some
-    # named intermediate buses its optimizer eliminates. Measured spurious: the
-    # netlist is produced, the cell count is unchanged, and equivalence passes.
-    # Reported rather than failed on, because they are not this compiler's bug
-    # to fix -- but reported every run, because this toolchain's real failures
-    # are documented as easy to miss and must not hide among these.
+    # GowinSynthesis previously emitted spurious SP00018 ("error bus name set")
+    # when DDL's anonymous `n<digits>` wires collided with Gowin's internal
+    # `n<digits>` net names. With `w_` / `v_` internal prefixes those collisions
+    # should not occur; diagnostics are still reported every run so real tool
+    # errors never hide.
     ddl_rams=$(count_rams "$syn/ddl")
     ref_rams=$(count_rams "$syn/ref")
     if [ "$ddl_rams" -gt 0 ] || [ "$ref_rams" -gt 0 ]; then

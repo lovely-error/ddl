@@ -400,8 +400,8 @@ fn a_narrow_dynamic_write_leaves_unreachable_elements_alone() {
         "fun w (a: [u8; 4], i: u1, val: u8, o: out [u8; 4])\n  \
          var b: [u8; 4] = a\n  b[i] = val\n  o = b\n",
     );
-    assert!(v.contains("(n3 == 2'd2) ? val : a[23:16]"), "{}", v);
-    assert!(v.contains("(n3 == 2'd3) ? val : a[31:24]"), "{}", v);
+    assert!(v.contains("(w_3 == 2'd2) ? val : a[23:16]"), "{}", v);
+    assert!(v.contains("(w_3 == 2'd3) ? val : a[31:24]"), "{}", v);
 }
 
 #[test]
