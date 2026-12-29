@@ -112,7 +112,7 @@ pub fn parse_source<'a>(map: &'a SourceMap) -> Result<Parsed<'a>, Vec<Diag>> {
                     } else {
                         format!("unexpected `{}`", word)
                     },
-                    "expected a top-level `process`, `sequence`, `graph`, `fun`, `struct` or `enum` declaration".to_string(),
+                    "expected a top-level `process`, `sequence`, `graph`, `fun`, `struct`, `state`, `enum`, `impl`, `extern`, `const`, `type` or `@static_assert` declaration".to_string(),
                 ),
             };
             Err(vec![Diag::error(span, msg).with_note(note)])

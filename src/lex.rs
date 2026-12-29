@@ -999,49 +999,63 @@ fn try_parse_arg_type_qualifier(
     mut char_ptr: *const u8,
     char_end_ptr: *const u8,
 ) -> Result<(ArgTypeQualifier, *const u8), ()> {
-    // A labelled block rather than a `loop` that always breaks. The two
-    // compile the same and only one says what it is; the `loop` spelling
-    // predates labelled blocks being stable.
     let qualifier = 'qualifier: {
-        let (is_out, new_ptr) = strip_prefix_on_match(char_ptr, char_end_ptr, "inout ");
-        if is_out {
-            char_ptr = new_ptr;
-            break 'qualifier ArgTypeQualifier::Inout
+        let (is_inout, new_ptr) = strip_prefix_on_match(char_ptr, char_end_ptr, "inout");
+        if is_inout && any_delimiter_present(new_ptr, char_end_ptr) {
+            let (_, after_ws) = skip_whitespaces(new_ptr, char_end_ptr);
+            char_ptr = after_ws;
+            break 'qualifier ArgTypeQualifier::Inout;
         }
-        let (is_in, new_ptr) = strip_prefix_on_match(char_ptr, char_end_ptr, "out ");
-        if is_in {
-            char_ptr = new_ptr;
-            break 'qualifier ArgTypeQualifier::Out
+        let (is_out, new_ptr) = strip_prefix_on_match(char_ptr, char_end_ptr, "out");
+        if is_out && any_delimiter_present(new_ptr, char_end_ptr) {
+            let (_, after_ws) = skip_whitespaces(new_ptr, char_end_ptr);
+            char_ptr = after_ws;
+            break 'qualifier ArgTypeQualifier::Out;
         }
-        let (is_wire, new_ptr) = strip_prefix_on_match(char_ptr, char_end_ptr, "wire ");
-        if is_wire {
-            let (is_in, ptr) = strip_prefix_on_match(new_ptr, char_end_ptr, "in ");
-            if is_in {
-                char_ptr = ptr;
-                break 'qualifier ArgTypeQualifier::WireIn
+        let (is_wire, new_ptr) = strip_prefix_on_match(char_ptr, char_end_ptr, "wire");
+        if is_wire && any_delimiter_present(new_ptr, char_end_ptr) {
+            let (_, after_wire) = skip_whitespaces(new_ptr, char_end_ptr);
+            let (is_in, ptr) = strip_prefix_on_match(after_wire, char_end_ptr, "in");
+            if is_in && any_delimiter_present(ptr, char_end_ptr) {
+                let (_, after_in) = skip_whitespaces(ptr, char_end_ptr);
+                char_ptr = after_in;
+                break 'qualifier ArgTypeQualifier::WireIn;
             }
-            let (is_out, ptr) = strip_prefix_on_match(new_ptr, char_end_ptr, "out ");
-            if is_out {
-                char_ptr = ptr;
-                break 'qualifier ArgTypeQualifier::WireOut
+            let (is_out, ptr) = strip_prefix_on_match(after_wire, char_end_ptr, "out");
+            if is_out && any_delimiter_present(ptr, char_end_ptr) {
+                let (_, after_out) = skip_whitespaces(ptr, char_end_ptr);
+                char_ptr = after_out;
+                break 'qualifier ArgTypeQualifier::WireOut;
             }
+            diagnose(
+                after_wire,
+                "`wire` must be followed by `in` or `out`".to_string(),
+                Some("write a wire port as `name: wire in T` or `name: wire out T`".to_string()),
+            );
             return Err(());
         }
-        let (is_buffer, new_ptr) = strip_prefix_on_match(char_ptr, char_end_ptr, "buffer ");
-        if is_buffer {
-            let (is_in, ptr) = strip_prefix_on_match(new_ptr, char_end_ptr, "in ");
-            if is_in {
-                char_ptr = ptr;
-                break 'qualifier ArgTypeQualifier::BufferIn
+        let (is_buffer, new_ptr) = strip_prefix_on_match(char_ptr, char_end_ptr, "buffer");
+        if is_buffer && any_delimiter_present(new_ptr, char_end_ptr) {
+            let (_, after_buf) = skip_whitespaces(new_ptr, char_end_ptr);
+            let (is_in, ptr) = strip_prefix_on_match(after_buf, char_end_ptr, "in");
+            if is_in && any_delimiter_present(ptr, char_end_ptr) {
+                let (_, after_in) = skip_whitespaces(ptr, char_end_ptr);
+                char_ptr = after_in;
+                break 'qualifier ArgTypeQualifier::BufferIn;
             }
-            let (is_out, ptr) = strip_prefix_on_match(new_ptr, char_end_ptr, "out ");
-            if is_out {
-                char_ptr = ptr;
-                break 'qualifier ArgTypeQualifier::BufferOut
+            let (is_out, ptr) = strip_prefix_on_match(after_buf, char_end_ptr, "out");
+            if is_out && any_delimiter_present(ptr, char_end_ptr) {
+                let (_, after_out) = skip_whitespaces(ptr, char_end_ptr);
+                char_ptr = after_out;
+                break 'qualifier ArgTypeQualifier::BufferOut;
             }
+            diagnose(
+                after_buf,
+                "`buffer` must be followed by `in` or `out`".to_string(),
+                Some("write a pipe port as `name: buffer in T` or `name: buffer out T`".to_string()),
+            );
             return Err(());
         }
-        char_ptr = new_ptr;
         break 'qualifier ArgTypeQualifier::In;
     };
     Ok((qualifier, char_ptr))
@@ -1062,6 +1076,9 @@ unsafe fn try_parse_type_expr(
     mut char_ptr: *const u8,
     char_end_ptr: *const u8,
 ) -> Result<(RawTypeExpr, *const u8), ()> {
+    let (_, new_ptr) = skip_whitespaces(char_ptr, char_end_ptr);
+    char_ptr = new_ptr;
+
     // `#[impl(lutram)] [T; n]`. The annotation binds to the array that follows,
     // so it is parsed here rather than at the declaration: it is part of what
     // the type IS, not a property of the name it is given.
@@ -1072,6 +1089,7 @@ unsafe fn try_parse_type_expr(
         // construct" -- which is what makes it worth naming. See
         // `ParseDiagnosis`.
         let at = char_ptr;
+        let (_, new_ptr) = skip_whitespaces(new_ptr, char_end_ptr);
         char_ptr = new_ptr;
         let (word, new_ptr) = match try_parse_alphanum(char_ptr, char_end_ptr) {
             Ok(v) => v,
@@ -1080,6 +1098,7 @@ unsafe fn try_parse_type_expr(
                 return Err(());
             }
         };
+        let (_, new_ptr) = skip_whitespaces(new_ptr, char_end_ptr);
         char_ptr = new_ptr;
         // `impl` is the only annotation there is; anything else is a typo, and
         // silently ignoring it would silently ignore a memory shape request.
@@ -1097,6 +1116,7 @@ unsafe fn try_parse_type_expr(
             diagnose(char_ptr, "`impl` names its backing store in brackets".to_string(), impl_note());
             return Err(());
         }
+        let (_, new_ptr) = skip_whitespaces(new_ptr, char_end_ptr);
         char_ptr = new_ptr;
         let kind_at = char_ptr;
         let (kind_name, new_ptr) = match try_parse_alphanum(char_ptr, char_end_ptr) {
@@ -1106,6 +1126,7 @@ unsafe fn try_parse_type_expr(
                 return Err(());
             }
         };
+        let (_, new_ptr) = skip_whitespaces(new_ptr, char_end_ptr);
         char_ptr = new_ptr;
         // `lutram`, `bram` or `bkram` and nothing else. An unrecognised one is
         // rejected here rather than carried along as a span, because there is
@@ -1153,23 +1174,19 @@ unsafe fn try_parse_type_expr(
 
     let (is_arr_begin, new_ptr) = strip_prefix_on_match(char_ptr, char_end_ptr, "[");
     if is_arr_begin {
-        char_ptr = new_ptr;
-        let (_, new_ptr) = skip_whitespaces(char_ptr, char_end_ptr);
+        let (_, new_ptr) = skip_trivia(new_ptr, char_end_ptr);
         char_ptr = new_ptr;
         let (ete, new_ptr) = try_parse_type_expr(char_ptr, char_end_ptr)?;
-        char_ptr = new_ptr;
-        let (_, new_ptr) = skip_whitespaces(char_ptr, char_end_ptr);
+        let (_, new_ptr) = skip_trivia(new_ptr, char_end_ptr);
         char_ptr = new_ptr;
         let (is_sep, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, ";");
         if !is_sep {
             return Err(())
         }
-        char_ptr = tail;
-        let (_, new_ptr) = skip_whitespaces(char_ptr, char_end_ptr);
+        let (_, new_ptr) = skip_trivia(tail, char_end_ptr);
         char_ptr = new_ptr;
-        let (expr, new_ptr) = try_parse_expr(char_ptr, char_end_ptr, 0)?;
-        char_ptr = new_ptr;
-        let (_, new_ptr) = skip_whitespaces(char_ptr, char_end_ptr);
+        let (expr, new_ptr) = try_parse_expr_opts(char_ptr, char_end_ptr, 0, false, true)?;
+        let (_, new_ptr) = skip_trivia(new_ptr, char_end_ptr);
         char_ptr = new_ptr;
         let (is_sep, new_ptr) = strip_prefix_on_match(char_ptr, char_end_ptr, "]");
         if !is_sep {
@@ -1179,8 +1196,6 @@ unsafe fn try_parse_type_expr(
         let ty_expr = RawTypeExpr::Array(Box::new(ete), expr);
         return Ok((ty_expr, char_ptr))
     }
-    let (_, new_ptr) = skip_whitespaces(char_ptr, char_end_ptr);
-    char_ptr = new_ptr;
 
     // `u<expr>` / `i<expr>` -- computed scalar integer width.
     let (is_u_width, u_tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "u<");
@@ -1188,11 +1203,10 @@ unsafe fn try_parse_type_expr(
     if is_u_width || is_i_width {
         let signed = is_i_width;
         char_ptr = if signed { i_tail } else { u_tail };
-        let (_, new_ptr) = skip_whitespaces(char_ptr, char_end_ptr);
+        let (_, new_ptr) = skip_trivia(char_ptr, char_end_ptr);
         char_ptr = new_ptr;
-        let (width_expr, new_ptr) = try_parse_expr_before_gt(char_ptr, char_end_ptr, 0)?;
-        char_ptr = new_ptr;
-        let (_, new_ptr) = skip_whitespaces(char_ptr, char_end_ptr);
+        let (width_expr, new_ptr) = try_parse_expr_opts(char_ptr, char_end_ptr, 0, true, true)?;
+        let (_, new_ptr) = skip_trivia(new_ptr, char_end_ptr);
         char_ptr = new_ptr;
         let (closed, new_ptr) = strip_prefix_on_match(char_ptr, char_end_ptr, ">");
         if !closed {
@@ -1227,9 +1241,25 @@ unsafe fn try_parse_opt_generic_params(
     }
     let mut params = Vec::new();
     loop {
-        let (_, next) = skip_whitespaces(ptr, char_end_ptr);
+        let (_, next) = skip_trivia(ptr, char_end_ptr);
         ptr = next;
-        let (param, next) = try_parse_alphanum(ptr, char_end_ptr)?;
+        if !params.is_empty() {
+            let (is_close, next) = strip_prefix_on_match(ptr, char_end_ptr, ">");
+            if is_close {
+                return Ok((params, next));
+            }
+        }
+        let (param, next) = match try_parse_alphanum(ptr, char_end_ptr) {
+            Ok(v) => v,
+            Err(()) => {
+                diagnose(
+                    ptr,
+                    "expected a generic parameter (such as `` `T ``) inside `<...>`".to_string(),
+                    Some("DDL marks generic parameters with a leading backtick (`T, `N)".to_string()),
+                );
+                return Err(());
+            }
+        };
         if !param.as_str().starts_with('`') {
             diagnose(
                 param.byte_ptr,
@@ -1244,7 +1274,7 @@ unsafe fn try_parse_opt_generic_params(
         }
         params.push(param);
         ptr = next;
-        let (_, next) = skip_whitespaces(ptr, char_end_ptr);
+        let (_, next) = skip_trivia(ptr, char_end_ptr);
         ptr = next;
         let (is_comma, next) = strip_prefix_on_match(ptr, char_end_ptr, ",");
         if is_comma {
@@ -1255,6 +1285,11 @@ unsafe fn try_parse_opt_generic_params(
         if is_close {
             return Ok((params, next));
         }
+        diagnose(
+            ptr,
+            "expected `,` or `>` in generic parameter list".to_string(),
+            None,
+        );
         return Err(());
     }
 }
@@ -1274,12 +1309,18 @@ unsafe fn try_parse_generic_args(
     }
     let mut args = Vec::new();
     loop {
-        let (_, next) = skip_whitespaces(ptr, char_end_ptr);
+        let (_, next) = skip_trivia(ptr, char_end_ptr);
         ptr = next;
+        if !args.is_empty() {
+            let (is_close, next) = strip_prefix_on_match(ptr, char_end_ptr, ">");
+            if is_close {
+                return Ok((args, next));
+            }
+        }
         let (arg, next) = try_parse_generic_arg(ptr, char_end_ptr)?;
         args.push(arg);
         ptr = next;
-        let (_, next) = skip_whitespaces(ptr, char_end_ptr);
+        let (_, next) = skip_trivia(ptr, char_end_ptr);
         ptr = next;
         let (is_comma, next) = strip_prefix_on_match(ptr, char_end_ptr, ",");
         if is_comma {
@@ -1312,7 +1353,7 @@ unsafe fn try_parse_generic_arg(
     if let Ok((name, after_name)) = try_parse_alphanum(char_ptr, char_end_ptr) {
         let (_, after_ws) = skip_whitespaces(after_name, char_end_ptr);
         if let Ok((nested_args, after_nested)) = try_parse_generic_args(after_ws, char_end_ptr) {
-            let (_, after_tail_ws) = skip_whitespaces(after_nested, char_end_ptr);
+            let (_, after_tail_ws) = skip_trivia(after_nested, char_end_ptr);
             if strip_prefix_on_match(after_tail_ws, char_end_ptr, ",").0
                 || strip_prefix_on_match(after_tail_ws, char_end_ptr, ">").0
             {
@@ -1326,7 +1367,7 @@ unsafe fn try_parse_generic_arg(
     // 3. Expression stopping at `>`. If it's a lone non-numeric, non-builtin
     // identifier (e.g. `u32`, `addr_t`, `N`, `` `T ``), preserve as `Ident` so
     // `mono.rs` interprets it according to the target parameter's kind.
-    let (expr, tail) = try_parse_expr_before_gt(char_ptr, char_end_ptr, 0)?;
+    let (expr, tail) = try_parse_expr_opts(char_ptr, char_end_ptr, 0, true, true)?;
     if let RawExpr::InfixExpr { pieces } = &expr
         && let [InfixExprComponent::Subexpr(RawExpr::AnumSpan(span))] = &pieces[..]
         && !span.as_str().starts_with('@')
@@ -1359,6 +1400,11 @@ unsafe fn parse_arg_tuple_inner(
 ) -> Result<(Option<SelfReceiver>, RawArgDefTuple, *const u8), ()> {
     let (matched, new_ptr) = strip_prefix_on_match(char_ptr, char_end_ptr, "(");
     if !matched {
+        diagnose(
+            char_ptr,
+            "expected `(` to start parameter list".to_string(),
+            None,
+        );
         return Err(());
     }
     char_ptr = new_ptr;
@@ -1374,7 +1420,7 @@ unsafe fn parse_arg_tuple_inner(
         let (is_inout, after_inout) = strip_prefix_on_match(probe, char_end_ptr, "inout");
         let is_inout = is_inout && any_delimiter_present(after_inout, char_end_ptr);
         if is_inout {
-            let (_, after_ws) = skip_whitespaces(after_inout, char_end_ptr);
+            let (_, after_ws) = skip_trivia(after_inout, char_end_ptr);
             probe = after_ws;
         }
         let self_start = probe;
@@ -1397,6 +1443,11 @@ unsafe fn parse_arg_tuple_inner(
                 }
                 let (is_comma, after_comma) = strip_prefix_on_match(after_ws, char_end_ptr, ",");
                 if !is_comma {
+                    diagnose(
+                        after_ws,
+                        "expected `,` or `)` after `self` receiver".to_string(),
+                        None,
+                    );
                     return Err(());
                 }
                 char_ptr = after_comma;
@@ -1412,34 +1463,75 @@ unsafe fn parse_arg_tuple_inner(
     loop {
         let (_, new_ptr) = skip_trivia(char_ptr, char_end_ptr);
         char_ptr = new_ptr;
-        let (arg_name, new_ptr) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+        if !entries.is_empty() {
+            let (is_rparen, after_rparen) = strip_prefix_on_match(char_ptr, char_end_ptr, ")");
+            if is_rparen {
+                char_ptr = after_rparen;
+                break;
+            }
+        }
+        let (arg_name, new_ptr) = match try_parse_alphanum(char_ptr, char_end_ptr) {
+            Ok(v) => v,
+            Err(()) => {
+                diagnose(
+                    char_ptr,
+                    "expected a parameter name or `)`".to_string(),
+                    Some("parameters are written `name: [qualifier] Type`, separated by commas".to_string()),
+                );
+                return Err(());
+            }
+        };
         char_ptr = new_ptr;
-        let (_, new_ptr) = skip_whitespaces(char_ptr, char_end_ptr);
+        let (_, new_ptr) = skip_trivia(char_ptr, char_end_ptr);
         char_ptr = new_ptr;
         let (matched, new_ptr) = strip_prefix_on_match(char_ptr, char_end_ptr, ":");
         if !matched {
+            diagnose(
+                char_ptr,
+                format!("expected `:` after parameter `{}`", arg_name.as_str()),
+                Some("parameters are written `name: [qualifier] Type`".to_string()),
+            );
             return Err(());
         }
         char_ptr = new_ptr;
-        let (_, new_ptr) = skip_whitespaces(char_ptr, char_end_ptr);
+        let (_, new_ptr) = skip_trivia(char_ptr, char_end_ptr);
         char_ptr = new_ptr;
         let (argq, new_ptr) = try_parse_arg_type_qualifier(char_ptr, char_end_ptr)?;
         char_ptr = new_ptr;
-        let outcome = try_parse_type_expr(char_ptr, char_end_ptr);
-        let (ty_expr, new_ptr) = match outcome {
+        let (_, new_ptr) = skip_trivia(char_ptr, char_end_ptr);
+        char_ptr = new_ptr;
+        let (ty_expr, new_ptr) = match try_parse_type_expr(char_ptr, char_end_ptr) {
             Ok(val) => val,
-            Err(_) => return Err(()),
+            Err(_) => {
+                diagnose(
+                    char_ptr,
+                    format!("expected a type for parameter `{}`", arg_name.as_str()),
+                    None,
+                );
+                return Err(());
+            }
         };
         // `= <expr>`: the value of a constant parameter.
-        let (_, after_ty) = skip_whitespaces(new_ptr, char_end_ptr);
+        let (_, after_ty) = skip_trivia(new_ptr, char_end_ptr);
         let (has_default, after_eq) = strip_prefix_on_match(after_ty, char_end_ptr, "=");
-        let mut new_ptr = new_ptr;
+        let mut new_ptr = after_ty;
         let mut default = None;
         if has_default {
-            let (_, tail) = skip_whitespaces(after_eq, char_end_ptr);
-            let (expr, tail) = try_parse_expr(tail, char_end_ptr, 0)?;
+            let (_, tail) = skip_trivia(after_eq, char_end_ptr);
+            let (expr, tail) = match try_parse_expr_opts(tail, char_end_ptr, 0, false, true) {
+                Ok(v) => v,
+                Err(()) => {
+                    diagnose(
+                        tail,
+                        format!("expected a default expression after `=` for parameter `{}`", arg_name.as_str()),
+                        None,
+                    );
+                    return Err(());
+                }
+            };
             default = Some(expr);
-            new_ptr = tail;
+            let (_, after_default) = skip_trivia(tail, char_end_ptr);
+            new_ptr = after_default;
         }
         // we have everything we need to build arg entry
         let arg_entry = RawArgTupleEntry {
@@ -1449,17 +1541,21 @@ unsafe fn parse_arg_tuple_inner(
             default,
         };
         entries.push(arg_entry);
-        let (_, new_ptr) = skip_whitespaces(new_ptr, char_end_ptr);
-        let (is_comma, new_ptr) = strip_prefix_on_match(new_ptr, char_end_ptr, ",");
+        let (is_comma, after_comma) = strip_prefix_on_match(new_ptr, char_end_ptr, ",");
         if is_comma {
-            char_ptr = new_ptr;
+            char_ptr = after_comma;
             continue;
         }
-        let (is_rparen, new_ptr) = strip_prefix_on_match(new_ptr, char_end_ptr, ")");
+        let (is_rparen, after_rparen) = strip_prefix_on_match(new_ptr, char_end_ptr, ")");
         if is_rparen {
-            char_ptr = new_ptr;
+            char_ptr = after_rparen;
             break;
         }
+        diagnose(
+            new_ptr,
+            "expected `,` or `)` after parameter".to_string(),
+            Some("separate parameters with `,` and close the list with `)`".to_string()),
+        );
         return Err(());
     }
     let args = RawArgDefTuple { entries };
@@ -1586,13 +1682,25 @@ unsafe fn try_parse_const_decl(
     char_ptr = tail;
     let (name, tail) = match try_parse_alphanum(char_ptr, char_end_ptr) {
         Ok(v) => v,
-        Err(()) => return Err(true),
+        Err(()) => {
+            diagnose(
+                char_ptr,
+                "expected a name after `const`".to_string(),
+                Some("constants are written `const NAME = <expr>`".to_string()),
+            );
+            return Err(true);
+        }
     };
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
     let (is_eq, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "=");
     if !is_eq {
+        diagnose(
+            char_ptr,
+            format!("expected `=` after constant `{}`", name.as_str()),
+            Some("constants are written `const NAME = <expr>`".to_string()),
+        );
         return Err(true);
     }
     char_ptr = tail;
@@ -1600,7 +1708,14 @@ unsafe fn try_parse_const_decl(
     char_ptr = tail;
     let (value, tail) = match try_parse_expr(char_ptr, char_end_ptr, scope_depth) {
         Ok(v) => v,
-        Err(()) => return Err(true),
+        Err(()) => {
+            diagnose(
+                char_ptr,
+                format!("expected a value expression after `=` for constant `{}`", name.as_str()),
+                None,
+            );
+            return Err(true);
+        }
     };
     Ok((RawConstDecl { name, value }, tail))
 }
@@ -1621,7 +1736,14 @@ unsafe fn try_parse_type_alias_decl(
     char_ptr = tail;
     let (name, tail) = match try_parse_alphanum(char_ptr, char_end_ptr) {
         Ok(v) => v,
-        Err(()) => return Err(true),
+        Err(()) => {
+            diagnose(
+                char_ptr,
+                "expected a name after `type`".to_string(),
+                Some("type aliases are written `type Name = <Type>`".to_string()),
+            );
+            return Err(true);
+        }
     };
     char_ptr = tail;
     let (generic_params, tail) = match try_parse_opt_generic_params(char_ptr, char_end_ptr) {
@@ -1633,6 +1755,11 @@ unsafe fn try_parse_type_alias_decl(
     char_ptr = tail;
     let (is_eq, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "=");
     if !is_eq {
+        diagnose(
+            char_ptr,
+            format!("expected `=` after type alias `{}`", name.as_str()),
+            Some("type aliases are written `type Name = <Type>`".to_string()),
+        );
         return Err(true);
     }
     char_ptr = tail;
@@ -1640,7 +1767,14 @@ unsafe fn try_parse_type_alias_decl(
     char_ptr = tail;
     let (target, tail) = match try_parse_type_expr(char_ptr, char_end_ptr) {
         Ok(v) => v,
-        Err(()) => return Err(true),
+        Err(()) => {
+            diagnose(
+                char_ptr,
+                format!("expected a target type after `=` for type alias `{}`", name.as_str()),
+                None,
+            );
+            return Err(true);
+        }
     };
     Ok((RawTypeAliasDecl { name, generic_params, target }, tail))
 }
@@ -1661,28 +1795,43 @@ unsafe fn try_parse_static_assert(
     char_ptr = tail;
     let (open, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "(");
     if !open {
+        diagnose(
+            char_ptr,
+            "expected `(` after `@static_assert`".to_string(),
+            Some("write `@static_assert(cond)` or `@static_assert(cond, \"message\")`".to_string()),
+        );
         return Err(());
     }
+    let (_, tail) = skip_trivia(tail, char_end_ptr);
     char_ptr = tail;
-    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
-    char_ptr = tail;
-    let (cond, tail) = try_parse_expr(char_ptr, char_end_ptr, scope_depth)?;
-    char_ptr = tail;
-    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    let (cond, tail) = try_parse_expr_opts(char_ptr, char_end_ptr, scope_depth, false, true)?;
+    let (_, tail) = skip_trivia(tail, char_end_ptr);
     char_ptr = tail;
     let (has_comma, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, ",");
     let message = if has_comma {
-        char_ptr = skip_expr_continuation(tail, char_end_ptr, scope_depth);
-        let (span, tail) = try_parse_line_string(char_ptr, char_end_ptr).map_err(|_| ())?;
+        let (_, tail) = skip_trivia(tail, char_end_ptr);
         char_ptr = tail;
-        Some(StrLiteral { pieces: vec![span] })
+        if strip_prefix_on_match(char_ptr, char_end_ptr, ")").0 {
+            None
+        } else {
+            let (span, tail) = try_parse_line_string(char_ptr, char_end_ptr).map_err(|_| ())?;
+            let (_, tail) = skip_trivia(tail, char_end_ptr);
+            let (has_trailing, after_trailing) = strip_prefix_on_match(tail, char_end_ptr, ",");
+            char_ptr = if has_trailing { after_trailing } else { tail };
+            Some(StrLiteral { pieces: vec![span] })
+        }
     } else {
         None
     };
-    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+    let (_, tail) = skip_trivia(char_ptr, char_end_ptr);
     char_ptr = tail;
     let (closed, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, ")");
     if !closed {
+        diagnose(
+            char_ptr,
+            "expected `)` to close `@static_assert`".to_string(),
+            None,
+        );
         return Err(());
     }
     Ok((RawStaticAssert { anchor, cond, message }, tail))
@@ -1699,7 +1848,7 @@ unsafe fn try_parse_for_loop(
     }
     char_ptr = tail;
     if !any_delimiter_present(char_ptr, char_end_ptr) {
-        return Err(true)
+        return Err(false);
     };
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
@@ -1711,7 +1860,7 @@ unsafe fn try_parse_for_loop(
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
     let (is_in, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "in");
-    if !is_in {
+    if !is_in || !any_delimiter_present(tail, char_end_ptr) {
         return Err(true);
     }
     char_ptr = tail;
@@ -1760,7 +1909,7 @@ unsafe fn try_parse_loop_stmt(
     }
     char_ptr = tail;
     if !any_delimiter_present(char_ptr, char_end_ptr) {
-        return Err(true)
+        return Err(false);
     };
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
@@ -1784,7 +1933,7 @@ unsafe fn try_parse_ite_stmt(
     }
     char_ptr = tail;
     if !any_delimiter_present(char_ptr, char_end_ptr) {
-        return Err(true)
+        return Err(false);
     };
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
@@ -1796,17 +1945,15 @@ unsafe fn try_parse_ite_stmt(
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
     // now we need to check 'then' part
-    let (then_depth, tail) = skip_trivia(char_ptr, char_end_ptr);
-    let is_linebreak = then_depth != 0;
+    let (is_linebreak, _) = strip_line_break(char_ptr, char_end_ptr);
     if is_linebreak {
+        let (then_depth, tail) = skip_trivia(char_ptr, char_end_ptr);
         // on line break we must enforce that 'then' is at the same depth as 'if'
         let at_same_depth = depth == then_depth;
         if !at_same_depth {
             return Err(true);
         }
         char_ptr = tail;
-    } else {
-        // this 'then' expr is on the same line as if
     }
     let (is_then, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "then");
     if !is_then {
@@ -1826,8 +1973,9 @@ unsafe fn try_parse_ite_stmt(
 
     // else part
     let mut false_case = None;
-    let (else_depth, tail) = skip_trivia(char_ptr, char_end_ptr);
-    let is_linebreak = else_depth != 0;
+    let (_, after_ws) = skip_whitespaces(char_ptr, char_end_ptr);
+    let (is_linebreak, _) = strip_line_break(after_ws, char_end_ptr);
+    let (else_depth, tail) = skip_trivia(after_ws, char_end_ptr);
 
     // A token at a different indentation belongs to an enclosing block, so
     // this `if` simply has no `else`.
@@ -1842,11 +1990,8 @@ unsafe fn try_parse_ite_stmt(
     }
 
     let (is_else, tail) = strip_prefix_on_match(tail, char_end_ptr, "else");
-    if is_else {
+    if is_else && any_delimiter_present(tail, char_end_ptr) {
         char_ptr = tail;
-        if !any_delimiter_present(char_ptr, char_end_ptr) {
-            return Err(true)
-        };
         let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
         char_ptr = tail;
         // Support `else if ... then ...` chains (both with and without a
@@ -1895,7 +2040,7 @@ unsafe fn try_parse_match_stmt(
     }
     char_ptr = tail;
     if !any_delimiter_present(char_ptr, char_end_ptr) {
-        return Err(true)
+        return Err(false);
     };
     let mut scruts = Vec::new();
     let mut after_comma = false;
@@ -2030,6 +2175,15 @@ unsafe fn try_parse_match_arm(
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
     let (rhs, tail) = try_parse_branch_body(char_ptr, char_end_ptr, arm_depth)?;
+    if !line_is_finished(tail, char_end_ptr) {
+        let (_, bad) = skip_whitespaces(tail, char_end_ptr);
+        diagnose(
+            bad,
+            "unexpected trailing tokens on `match` arm line".to_string(),
+            Some("each statement ends at the end of its line".to_string()),
+        );
+        return Err(());
+    }
     char_ptr = tail;
 
     let rs = MatchArm {
@@ -2188,7 +2342,7 @@ unsafe fn try_parse_var_decl_stmt(
     let binding;
     if is_tuple {
         char_ptr = tail;
-        let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+        let (_, tail) = skip_trivia(char_ptr, char_end_ptr);
         char_ptr = tail;
         let (first, tail) = match try_parse_alphanum(char_ptr, char_end_ptr) {
             Ok(val) => val,
@@ -2197,15 +2351,17 @@ unsafe fn try_parse_var_decl_stmt(
         char_ptr = tail;
         let mut names = vec![first];
         loop {
-            let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+            let (_, tail) = skip_trivia(char_ptr, char_end_ptr);
             char_ptr = tail;
             let (more, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, ",");
             if !more {
                 break;
             }
+            let (_, tail) = skip_trivia(tail, char_end_ptr);
             char_ptr = tail;
-            let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
-            char_ptr = tail;
+            if strip_prefix_on_match(char_ptr, char_end_ptr, ")").0 {
+                break;
+            }
             let (next, tail) = match try_parse_alphanum(char_ptr, char_end_ptr) {
                 Ok(val) => val,
                 Err(_) => return Err(true),
@@ -2215,6 +2371,11 @@ unsafe fn try_parse_var_decl_stmt(
         }
         let (closed, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, ")");
         if !closed {
+            diagnose(
+                char_ptr,
+                "expected `,` or `)` in tuple binding".to_string(),
+                None,
+            );
             return Err(true);
         }
         char_ptr = tail;
@@ -2277,6 +2438,8 @@ unsafe fn try_parse_var_decl_stmt(
 ///
 /// Two constructs are this shape and neither wants its own copy of the
 /// line-continuation rules below: `f(a, b)` and the concatenation `{a, b}`.
+/// Inside balanced delimiters, spaces, line breaks, comments, and a trailing
+/// comma before `close` are all permitted at any indentation.
 unsafe fn try_parse_delimited_tuple(
     mut char_ptr: *const u8,
     char_end_ptr: *const u8,
@@ -2291,51 +2454,34 @@ unsafe fn try_parse_delimited_tuple(
     char_ptr = tail;
     let mut args = Vec::new();
     loop {
-        let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+        let (_, tail) = skip_trivia(char_ptr, char_end_ptr);
         char_ptr = tail;
-        // The list may continue on the next line, whether the break comes
-        // after the opening delimiter or after a comma. A call with eight
-        // operands is unreadable on one line, and every port list in the
-        // SystemVerilog this replaces is wrapped.
-        //
-        // The continuation must be indented PAST the statement that opened the
-        // list. That is what keeps it distinguishable from the other thing a
-        // line break can start here -- an indented block -- and it is the same
-        // test the closing delimiter below makes, one level in the other
-        // direction.
-        let (depth, tail_) = skip_trivia(char_ptr, char_end_ptr);
-        let continues_on_next_line = depth > parent_depth;
-        if continues_on_next_line {
-            char_ptr = tail_;
+        let (is_close, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, close);
+        if is_close {
+            char_ptr = tail;
+            break;
+        }
+        let (arg, tail) = try_parse_expr_opts(char_ptr, char_end_ptr, parent_depth, false, true)?;
+        char_ptr = tail;
+        args.push(arg);
+        let (_, tail) = skip_trivia(char_ptr, char_end_ptr);
+        char_ptr = tail;
+        let (is_comma, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, ",");
+        if is_comma {
+            char_ptr = tail;
+            continue;
         }
         let (is_close, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, close);
         if is_close {
             char_ptr = tail;
             break;
         }
-        let (arg, tail) = try_parse_expr(char_ptr, char_end_ptr, parent_depth)?;
-        char_ptr = tail;
-        args.push(arg);
-        let (is_comma, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, ",");
-        if is_comma {
-            char_ptr = tail;
-        }
-        {
-            // special case to make it valid for the closing delimiter to
-            // appear on newline e.g. call(...\n)
-            let (close_depth, tail_) = skip_trivia(char_ptr, char_end_ptr);
-            let (is_close, tail_) = strip_prefix_on_match(tail_, char_end_ptr, close);
-            let is_linebreak = close_depth != 0;
-            let special_case = is_linebreak && is_close;
-            if special_case {
-                let is_correct_indent = close_depth == parent_depth;
-                if !is_correct_indent {
-                    return Err(());
-                }
-                char_ptr = tail_;
-                break;
-            }
-        }
+        diagnose(
+            char_ptr,
+            format!("expected `,` or `{}`", close),
+            None,
+        );
+        return Err(());
     }
     Ok((args, char_ptr))
 }
@@ -2364,6 +2510,15 @@ unsafe fn parse_indent_guided_block(
         }
         char_ptr = tail;
         let (stmt, tail) = try_parse_inner_stmt(char_ptr, char_end_ptr, anchore_depth)?;
+        if !line_is_finished(tail, char_end_ptr) {
+            let (_, bad) = skip_whitespaces(tail, char_end_ptr);
+            diagnose(
+                bad,
+                "unexpected trailing tokens on statement line".to_string(),
+                Some("each statement ends at the end of its line".to_string()),
+            );
+            return Err(());
+        }
         char_ptr = tail;
         stmts.push(stmt);
     }
@@ -2466,6 +2621,7 @@ unsafe fn try_parse_ternary(
     mut char_ptr: *const u8,
     char_end_ptr: *const u8,
     parent_depth: u32,
+    in_delim: bool,
 ) -> Result<(RawExpr, *const u8), ()> {
     let (is_if, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "if");
     if !is_if {
@@ -2475,10 +2631,13 @@ unsafe fn try_parse_ternary(
     if !any_delimiter_present(char_ptr, char_end_ptr) {
         return Err(());
     }
-    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
-    char_ptr = tail;
+    char_ptr = if in_delim {
+        skip_trivia(char_ptr, char_end_ptr).1
+    } else {
+        skip_whitespaces(char_ptr, char_end_ptr).1
+    };
 
-    let (cond, tail) = try_parse_expr(char_ptr, char_end_ptr, parent_depth)?;
+    let (cond, tail) = try_parse_expr_opts(char_ptr, char_end_ptr, parent_depth, false, in_delim)?;
     char_ptr = tail;
 
     // A line break before `then` is allowed so a long chain can be wrapped.
@@ -2491,10 +2650,13 @@ unsafe fn try_parse_ternary(
     if !any_delimiter_present(char_ptr, char_end_ptr) {
         return Err(());
     }
-    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
-    char_ptr = tail;
+    char_ptr = if in_delim {
+        skip_trivia(char_ptr, char_end_ptr).1
+    } else {
+        skip_whitespaces(char_ptr, char_end_ptr).1
+    };
 
-    let (then_e, tail) = try_parse_expr(char_ptr, char_end_ptr, parent_depth)?;
+    let (then_e, tail) = try_parse_expr_opts(char_ptr, char_end_ptr, parent_depth, false, in_delim)?;
     char_ptr = tail;
 
     let (_, tail) = skip_trivia(char_ptr, char_end_ptr);
@@ -2506,10 +2668,13 @@ unsafe fn try_parse_ternary(
     if !any_delimiter_present(char_ptr, char_end_ptr) {
         return Err(());
     }
-    let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
-    char_ptr = tail;
+    char_ptr = if in_delim {
+        skip_trivia(char_ptr, char_end_ptr).1
+    } else {
+        skip_whitespaces(char_ptr, char_end_ptr).1
+    };
 
-    let (else_e, tail) = try_parse_expr(char_ptr, char_end_ptr, parent_depth)?;
+    let (else_e, tail) = try_parse_expr_opts(char_ptr, char_end_ptr, parent_depth, false, in_delim)?;
     char_ptr = tail;
 
     let rs = RawExpr::Ternary {
@@ -2575,27 +2740,32 @@ unsafe fn try_parse_expr_1(
     mut char_ptr: *const u8,
     char_end_ptr: *const u8,
     parent_depth: u32,
+    in_delim: bool,
 ) -> Result<(RawExpr, *const u8), ()> {
     // `if c then a else b` as a value.
     //
     // This is also what makes `else if` work: the else branch is an
     // expression, so it can be another `if`.
-    if let Ok((expr, tail)) = try_parse_ternary(char_ptr, char_end_ptr, parent_depth) {
+    if let Ok((expr, tail)) = try_parse_ternary(char_ptr, char_end_ptr, parent_depth, in_delim) {
         return Ok((expr, tail));
     }
 
     // parened expr?
     let (is_paren_begin, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "(");
     if is_paren_begin {
-        char_ptr = tail;
-        let (expr, tail) = try_parse_expr(char_ptr, char_end_ptr, parent_depth)?;
-        char_ptr = tail;
-        let (is_paren_end, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, ")");
+        let (_, tail) = skip_trivia(tail, char_end_ptr);
+        let (expr, tail) = try_parse_expr_opts(tail, char_end_ptr, parent_depth, false, true)?;
+        let (_, tail) = skip_trivia(tail, char_end_ptr);
+        let (is_paren_end, tail) = strip_prefix_on_match(tail, char_end_ptr, ")");
         if !is_paren_end {
+            diagnose(
+                tail,
+                "expected `)` to close parenthesized expression".to_string(),
+                None,
+            );
             return Err(());
         }
-        char_ptr = tail;
-        return Ok((expr, char_ptr));
+        return Ok((expr, tail));
     }
 
     // concatenation?
@@ -2629,10 +2799,12 @@ unsafe fn try_parse_expr_1(
     macro prefix_op_rule($sym:expr, $op:expr) {
         let (is_match, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, $sym);
         if is_match {
-            char_ptr = tail;
-            let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
-            char_ptr = tail;
-            let (operand, tail) = try_parse_expr_2(char_ptr, char_end_ptr, parent_depth)?;
+            char_ptr = if in_delim {
+                skip_trivia(tail, char_end_ptr).1
+            } else {
+                skip_whitespaces(tail, char_end_ptr).1
+            };
+            let (operand, tail) = try_parse_expr_2(char_ptr, char_end_ptr, parent_depth, in_delim)?;
             return Ok((
                 RawExpr::Unary { op: $op, operand: Box::new(operand) },
                 tail,
@@ -2670,11 +2842,16 @@ unsafe fn try_parse_expr_1(
         let (_, after_ws) = skip_whitespaces(tail, char_end_ptr);
         let (has_open, after_open) = strip_prefix_on_match(after_ws, char_end_ptr, "(");
         if has_open {
-            let (_, ty_start) = skip_whitespaces(after_open, char_end_ptr);
+            let (_, ty_start) = skip_trivia(after_open, char_end_ptr);
             let (ty, after_ty) = try_parse_type_expr(ty_start, char_end_ptr)?;
-            let (_, after_ty_ws) = skip_whitespaces(after_ty, char_end_ptr);
+            let (_, after_ty_ws) = skip_trivia(after_ty, char_end_ptr);
             let (has_close, after_close) = strip_prefix_on_match(after_ty_ws, char_end_ptr, ")");
             if !has_close {
+                diagnose(
+                    after_ty_ws,
+                    "expected `)` to close `@width(...)`".to_string(),
+                    None,
+                );
                 return Err(());
             }
             return Ok((RawExpr::WidthOf(Box::new(ty)), after_close));
@@ -2713,22 +2890,30 @@ unsafe fn try_parse_expr_2(
     mut char_ptr: *const u8,
     char_end_ptr: *const u8,
     parent_depth: u32,
+    in_delim: bool,
 ) -> Result<(RawExpr, *const u8), ()> {
     let mut expr;
-    let (head, tail) = try_parse_expr_1(char_ptr, char_end_ptr, parent_depth)?;
+    let (head, tail) = try_parse_expr_1(char_ptr, char_end_ptr, parent_depth, in_delim)?;
     char_ptr = tail;
     expr = head;
 
     'inner: loop {
         let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
         char_ptr = tail;
+        let chain_probe = if in_delim {
+            skip_trivia(char_ptr, char_end_ptr).1
+        } else {
+            char_ptr
+        };
 
         // qualified path (`Enum::Variant`) or turbofish (`Name::<u32, 8>`)?
-        let (is_path_sep, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "::");
+        let (is_path_sep, tail) = strip_prefix_on_match(chain_probe, char_end_ptr, "::");
         if is_path_sep {
-            char_ptr = tail;
-            let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
-            char_ptr = tail;
+            char_ptr = if in_delim {
+                skip_trivia(tail, char_end_ptr).1
+            } else {
+                skip_whitespaces(tail, char_end_ptr).1
+            };
             if let Ok((args, tail)) = try_parse_generic_args(char_ptr, char_end_ptr) {
                 char_ptr = tail;
                 expr = RawExpr::Turbofish {
@@ -2759,7 +2944,7 @@ unsafe fn try_parse_expr_2(
             continue 'inner;
         }
 
-        let (is_dot, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, ".");
+        let (is_dot, tail) = strip_prefix_on_match(chain_probe, char_end_ptr, ".");
         let (is_second_dot, _) = strip_prefix_on_match(tail, char_end_ptr, ".");
         if is_dot && !is_second_dot {
             char_ptr = tail;
@@ -2787,14 +2972,16 @@ unsafe fn try_parse_expr_2(
         // subscript access?
         let (is_subscript_begin, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "[");
         if is_subscript_begin {
-            char_ptr = tail;
-            let (index, tail) = try_parse_expr(char_ptr, char_end_ptr, parent_depth)?;
-            char_ptr = tail;
-            let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
-            char_ptr = tail;
-            let (is_subscript_end, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "]");
+            let (_, tail) = skip_trivia(tail, char_end_ptr);
+            let (index, tail) = try_parse_expr_opts(tail, char_end_ptr, parent_depth, false, true)?;
+            let (_, tail) = skip_trivia(tail, char_end_ptr);
+            let (is_subscript_end, tail) = strip_prefix_on_match(tail, char_end_ptr, "]");
             if !is_subscript_end {
-                // unexpected parse
+                diagnose(
+                    tail,
+                    "expected `]` to close subscript".to_string(),
+                    None,
+                );
                 return Err(());
             }
             char_ptr = tail;
@@ -2811,20 +2998,12 @@ unsafe fn try_parse_expr_2(
     Ok((expr, char_ptr))
 }
 
-unsafe fn try_parse_expr_before_gt(
-    char_ptr: *const u8,
-    char_end_ptr: *const u8,
-    parent_depth: u32,
-) -> Result<(RawExpr, *const u8), ()> {
-    try_parse_expr_opts(char_ptr, char_end_ptr, parent_depth, true)
-}
-
 unsafe fn try_parse_expr(
     char_ptr: *const u8,
     char_end_ptr: *const u8,
     parent_depth: u32,
 ) -> Result<(RawExpr, *const u8), ()> {
-    try_parse_expr_opts(char_ptr, char_end_ptr, parent_depth, false)
+    try_parse_expr_opts(char_ptr, char_end_ptr, parent_depth, false, false)
 }
 
 unsafe fn try_parse_expr_opts(
@@ -2832,48 +3011,63 @@ unsafe fn try_parse_expr_opts(
     char_end_ptr: *const u8,
     parent_depth: u32,
     stop_at_gt: bool,
+    in_delim: bool,
 ) -> Result<(RawExpr, *const u8), ()> {
     let _nesting = match enter_nesting() {
         Some(g) => g,
         None => return Err(()),
     };
-    // An expression starting at a line break is a statement block.
-    //
-    // Recognises both LF and CRLF
-    let (is_block_start, _) = strip_line_break(char_ptr, char_end_ptr);
-    if is_block_start {
-        // multiline string?
-        match try_parse_multiline_string(char_ptr, char_end_ptr, parent_depth) {
-            Ok((str, tail)) => return Ok((RawExpr::StrLiteral(str), tail)),
-            Err(deep) => {
-                if deep {
-                    return Err(());
+    if in_delim {
+        let (_, tail) = skip_trivia(char_ptr, char_end_ptr);
+        char_ptr = tail;
+    } else {
+        // An expression starting at a line break is a statement block.
+        //
+        // Recognises both LF and CRLF
+        let (is_block_start, _) = strip_line_break(char_ptr, char_end_ptr);
+        if is_block_start {
+            // multiline string?
+            match try_parse_multiline_string(char_ptr, char_end_ptr, parent_depth) {
+                Ok((str, tail)) => return Ok((RawExpr::StrLiteral(str), tail)),
+                Err(deep) => {
+                    if deep {
+                        return Err(());
+                    }
                 }
             }
+            // stmt block
+            let (block, tail) = parse_indent_guided_block(char_ptr, char_end_ptr, parent_depth)?;
+            char_ptr = tail;
+            return Ok((RawExpr::StmtBlock(block), char_ptr));
         }
-        // stmt block
-        let (block, tail) = parse_indent_guided_block(char_ptr, char_end_ptr, parent_depth)?;
-        char_ptr = tail;
-        return Ok((RawExpr::StmtBlock(block), char_ptr));
     }
 
     let mut pieces = Vec::new();
-    let (head, tail) = try_parse_expr_2(char_ptr, char_end_ptr, parent_depth)?;
+    let (head, tail) = try_parse_expr_2(char_ptr, char_end_ptr, parent_depth, in_delim)?;
     char_ptr = tail;
     pieces.push(InfixExprComponent::Subexpr(head));
 
     loop {
         let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
         char_ptr = tail;
+        let op_probe = if in_delim {
+            skip_trivia(char_ptr, char_end_ptr).1
+        } else {
+            char_ptr
+        };
 
         // expr with infix ops?
         macro infix_op_match_rule($sym:expr, $se_kind:expr) {
-            let (is_match, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, $sym);
+            let (is_match, tail) = strip_prefix_on_match(op_probe, char_end_ptr, $sym);
             if is_match {
                 char_ptr = tail;
                 pieces.push(InfixExprComponent::Basic($se_kind));
-                char_ptr = skip_expr_continuation(char_ptr, char_end_ptr, parent_depth);
-                let (piece, tail) = try_parse_expr_2(char_ptr, char_end_ptr, parent_depth)?;
+                char_ptr = if in_delim {
+                    skip_trivia(char_ptr, char_end_ptr).1
+                } else {
+                    skip_expr_continuation(char_ptr, char_end_ptr, parent_depth)
+                };
+                let (piece, tail) = try_parse_expr_2(char_ptr, char_end_ptr, parent_depth, in_delim)?;
                 char_ptr = tail;
                 pieces.push(InfixExprComponent::Subexpr(piece));
                 continue;
@@ -2967,7 +3161,13 @@ pub unsafe fn try_parse_enum_decl(
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
-    let (enum_name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+    let (enum_name, tail) = match try_parse_alphanum(char_ptr, char_end_ptr) {
+        Ok(v) => v,
+        Err(()) => {
+            diagnose(char_ptr, "expected a name after `enum`".to_string(), None);
+            return Err(());
+        }
+    };
     char_ptr = tail;
     let (generic_params, tail) = try_parse_opt_generic_params(char_ptr, char_end_ptr)?;
     char_ptr = tail;
@@ -2981,17 +3181,36 @@ pub unsafe fn try_parse_enum_decl(
         char_ptr = tail;
         let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
         char_ptr = tail;
-        let (ty, tail) = try_parse_type_expr(char_ptr, char_end_ptr)?;
+        let (ty, tail) = match try_parse_type_expr(char_ptr, char_end_ptr) {
+            Ok(v) => v,
+            Err(()) => {
+                diagnose(
+                    char_ptr,
+                    format!("expected a tag type after `:` for enum `{}`", enum_name.as_str()),
+                    None,
+                );
+                return Err(());
+            }
+        };
         char_ptr = tail;
         Some(ty)
     } else {
         None
     };
+    if !line_is_finished(char_ptr, char_end_ptr) {
+        let (_, bad) = skip_whitespaces(char_ptr, char_end_ptr);
+        diagnose(bad, "unexpected token after `enum` header".to_string(), None);
+        return Err(());
+    }
 
-    let (body_ancore_depth, _) = skip_trivia(char_ptr, char_end_ptr);
+    let (body_ancore_depth, body_at) = skip_trivia(char_ptr, char_end_ptr);
     let inbound = anchor_depth < body_ancore_depth;
     if !inbound {
-        // an enum with no variants is invalid
+        diagnose(
+            body_at,
+            format!("`enum` `{}` needs at least one indented variant", enum_name.as_str()),
+            None,
+        );
         return Err(());
     }
 
@@ -3052,12 +3271,10 @@ unsafe fn try_parse_enum_field(
     // the line above it.
     let (has_payload, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, "(");
     if has_payload {
-        char_ptr = tail;
-        let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+        let (_, tail) = skip_trivia(tail, char_end_ptr);
         char_ptr = tail;
         let (ty, tail) = try_parse_type_expr(char_ptr, char_end_ptr)?;
-        char_ptr = tail;
-        let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+        let (_, tail) = skip_trivia(tail, char_end_ptr);
         char_ptr = tail;
         let (closed, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, ")");
         if !closed {
@@ -3116,17 +3333,32 @@ pub unsafe fn try_parse_struct_decl(
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
-    let (struct_name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+    let (struct_name, tail) = match try_parse_alphanum(char_ptr, char_end_ptr) {
+        Ok(v) => v,
+        Err(()) => {
+            diagnose(char_ptr, "expected a name after `struct`".to_string(), None);
+            return Err(());
+        }
+    };
     char_ptr = tail;
     let (generic_params, tail) = try_parse_opt_generic_params(char_ptr, char_end_ptr)?;
     char_ptr = tail;
+    if !line_is_finished(char_ptr, char_end_ptr) {
+        let (_, bad) = skip_whitespaces(char_ptr, char_end_ptr);
+        diagnose(bad, "unexpected token after `struct` header".to_string(), None);
+        return Err(());
+    }
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
 
-    let (body_ancore_depth, _) = skip_trivia(char_ptr, char_end_ptr);
+    let (body_ancore_depth, body_at) = skip_trivia(char_ptr, char_end_ptr);
     let inbound = anchor_depth < body_ancore_depth;
     if !inbound {
-        // no field struct is invalid
+        diagnose(
+            body_at,
+            format!("`struct` `{}` needs at least one indented field", struct_name.as_str()),
+            None,
+        );
         return Err(());
     } 
 
@@ -3218,15 +3450,31 @@ pub unsafe fn try_parse_state_decl(
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
-    let (state_name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+    let (state_name, tail) = match try_parse_alphanum(char_ptr, char_end_ptr) {
+        Ok(v) => v,
+        Err(()) => {
+            diagnose(char_ptr, "expected a name after `state`".to_string(), None);
+            return Err(());
+        }
+    };
     char_ptr = tail;
     let (generic_params, tail) = try_parse_opt_generic_params(char_ptr, char_end_ptr)?;
     char_ptr = tail;
+    if !line_is_finished(char_ptr, char_end_ptr) {
+        let (_, bad) = skip_whitespaces(char_ptr, char_end_ptr);
+        diagnose(bad, "unexpected token after `state` header".to_string(), None);
+        return Err(());
+    }
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
 
-    let (body_depth, _) = skip_trivia(char_ptr, char_end_ptr);
+    let (body_depth, body_at) = skip_trivia(char_ptr, char_end_ptr);
     if anchor_depth >= body_depth {
+        diagnose(
+            body_at,
+            format!("`state` `{}` needs at least one indented field", state_name.as_str()),
+            None,
+        );
         return Err(());
     }
 
@@ -3311,22 +3559,33 @@ pub unsafe fn try_parse_sequence_decl(
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
-    let (proc_name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+    let (proc_name, tail) = match try_parse_alphanum(char_ptr, char_end_ptr) {
+        Ok(v) => v,
+        Err(()) => {
+            diagnose(char_ptr, "expected a name after `sequence`".to_string(), None);
+            return Err(());
+        }
+    };
     char_ptr = tail;
     let (generic_params, tail) = try_parse_opt_generic_params(char_ptr, char_end_ptr)?;
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
-    let outcome = parse_arg_tuple(char_ptr, char_end_ptr);
-    let (args, tail) = match outcome {
-        Ok(val) => val,
-        Err(_) => return Err(()),
-    };
+    let (args, tail) = parse_arg_tuple(char_ptr, char_end_ptr)?;
     char_ptr = tail;
-    let (body_ancore_depth, _) = skip_trivia(char_ptr, char_end_ptr);
+    if !line_is_finished(char_ptr, char_end_ptr) {
+        let (_, bad) = skip_whitespaces(char_ptr, char_end_ptr);
+        diagnose(bad, "unexpected token after `sequence` header".to_string(), None);
+        return Err(());
+    }
+    let (body_ancore_depth, body_at) = skip_trivia(char_ptr, char_end_ptr);
     let inbound = anchor_depth < body_ancore_depth;
     if !inbound {
-        // no stmt process is invalid
+        diagnose(
+            body_at,
+            format!("`sequence` `{}` needs an indented body", proc_name.as_str()),
+            None,
+        );
         return Err(());
     } 
 
@@ -3348,6 +3607,11 @@ pub unsafe fn try_parse_sequence_decl(
                     return Err(());
                 }
             };
+        if !line_is_finished(tail, char_end_ptr) {
+            let (_, bad) = skip_whitespaces(tail, char_end_ptr);
+            note_body_fail(fail, bad, "sequence");
+            return Err(());
+        }
         stmts.push(inner_stmt);
         char_ptr = tail;
     }
@@ -3485,12 +3749,17 @@ fn enter_nesting() -> Option<Nesting> {
     })
 }
 
+/// Clears any named diagnosis recorded during a declaration that succeeded.
+fn clear_diagnosis() {
+    DIAGNOSED.with(|slot| *slot.borrow_mut() = None);
+}
+
 /// Clears everything the parser carries between calls rather than in its
 /// arguments. `parse_top_level` is the only caller, and calls it first.
 fn reset_parse_state() {
     NESTING.with(|n| n.set(0));
     TOO_DEEP.with(|f| f.set(false));
-    DIAGNOSED.with(|slot| *slot.borrow_mut() = None);
+    clear_diagnosis();
 }
 
 /// Whether the last parse gave up because the source nested too deeply.
@@ -3556,7 +3825,13 @@ pub unsafe fn try_parse_graph_decl(
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
-    let (graph_name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+    let (graph_name, tail) = match try_parse_alphanum(char_ptr, char_end_ptr) {
+        Ok(v) => v,
+        Err(()) => {
+            diagnose(char_ptr, "expected a name after `graph`".to_string(), None);
+            return Err(());
+        }
+    };
     char_ptr = tail;
     let (generic_params, tail) = try_parse_opt_generic_params(char_ptr, char_end_ptr)?;
     char_ptr = tail;
@@ -3564,9 +3839,19 @@ pub unsafe fn try_parse_graph_decl(
     char_ptr = tail;
     let (args, tail) = parse_arg_tuple(char_ptr, char_end_ptr)?;
     char_ptr = tail;
+    if !line_is_finished(char_ptr, char_end_ptr) {
+        let (_, bad) = skip_whitespaces(char_ptr, char_end_ptr);
+        diagnose(bad, "unexpected token after `graph` header".to_string(), None);
+        return Err(());
+    }
 
-    let (body_depth, _) = skip_trivia(char_ptr, char_end_ptr);
+    let (body_depth, body_at) = skip_trivia(char_ptr, char_end_ptr);
     if anchor_depth >= body_depth {
+        diagnose(
+            body_at,
+            format!("`graph` `{}` needs an indented body", graph_name.as_str()),
+            None,
+        );
         return Err(());
     }
 
@@ -3585,7 +3870,8 @@ pub unsafe fn try_parse_graph_decl(
             }
         };
         if !line_is_finished(tail, char_end_ptr) {
-            note_body_fail(fail, tail, "graph");
+            let (_, bad) = skip_whitespaces(tail, char_end_ptr);
+            note_body_fail(fail, bad, "graph");
             return Err(());
         }
         body.push(stmt);
@@ -3609,18 +3895,25 @@ pub unsafe fn try_parse_extern_decl(
     }
     let has_separation = any_delimiter_present(tail, char_end_ptr);
     if !has_separation {
-        // todo: report a parse error here, because the user wrote `externName` and meant `extern Name`.
         return Err(());
     }
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
-    let (name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+    let (name, tail) = match try_parse_alphanum(char_ptr, char_end_ptr) {
+        Ok(v) => v,
+        Err(()) => {
+            diagnose(char_ptr, "expected a name after `extern`".to_string(), None);
+            return Err(());
+        }
+    };
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
     let (args, tail) = parse_arg_tuple(char_ptr, char_end_ptr)?;
     if !line_is_finished(tail, char_end_ptr) {
+        let (_, bad) = skip_whitespaces(tail, char_end_ptr);
+        diagnose(bad, "unexpected token after `extern` declaration".to_string(), None);
         return Err(());
     }
     Ok((RawExternDecl { name, args }, tail))
@@ -3722,10 +4015,27 @@ unsafe fn try_parse_graph_instance(
     loop {
         let (_, tail) = skip_trivia(char_ptr, char_end_ptr);
         char_ptr = tail;
-        let (arg, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+        if !args.is_empty() {
+            let (is_rparen, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, ")");
+            if is_rparen {
+                char_ptr = tail;
+                break;
+            }
+        }
+        let (arg, tail) = match try_parse_alphanum(char_ptr, char_end_ptr) {
+            Ok(v) => v,
+            Err(()) => {
+                diagnose(
+                    char_ptr,
+                    "expected a pipe or port name in graph instantiation".to_string(),
+                    None,
+                );
+                return Err(());
+            }
+        };
         args.push(arg);
         char_ptr = tail;
-        let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
+        let (_, tail) = skip_trivia(char_ptr, char_end_ptr);
         char_ptr = tail;
         let (is_comma, tail) = strip_prefix_on_match(char_ptr, char_end_ptr, ",");
         if is_comma {
@@ -3737,6 +4047,11 @@ unsafe fn try_parse_graph_instance(
             char_ptr = tail;
             break;
         }
+        diagnose(
+            char_ptr,
+            "expected `,` or `)` in graph instantiation".to_string(),
+            None,
+        );
         return Err(());
     }
     Ok((RawGraphInstance { module, generic_args, args }, char_ptr))
@@ -3760,29 +4075,40 @@ pub unsafe fn try_parse_process_decl(
     }
     let has_separation = any_delimiter_present(tail, char_end_ptr);
     if !has_separation {
-        // todo: report a parse error here, because the user wrote `processName` and meant `process Name`.
         return Err(());
     }
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
-    let (proc_name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+    let (proc_name, tail) = match try_parse_alphanum(char_ptr, char_end_ptr) {
+        Ok(v) => v,
+        Err(()) => {
+            diagnose(char_ptr, "expected a name after `process`".to_string(), None);
+            return Err(());
+        }
+    };
     char_ptr = tail;
     let (generic_params, tail) = try_parse_opt_generic_params(char_ptr, char_end_ptr)?;
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
-    let outcome = parse_arg_tuple(char_ptr, char_end_ptr);
-    let (args, tail) = match outcome {
-        Ok(val) => val,
-        Err(_) => return Err(()),
-    };
+    let (args, tail) = parse_arg_tuple(char_ptr, char_end_ptr)?;
     char_ptr = tail;
-    let (body_ancore_depth, _) = skip_trivia(char_ptr, char_end_ptr);
+    if !line_is_finished(char_ptr, char_end_ptr) {
+        let (_, bad) = skip_whitespaces(char_ptr, char_end_ptr);
+        diagnose(bad, "unexpected token after `process` header".to_string(), None);
+        return Err(());
+    }
+    let (body_ancore_depth, body_at) = skip_trivia(char_ptr, char_end_ptr);
     let inbound = anchor_depth < body_ancore_depth;
     if !inbound {
+        diagnose(
+            body_at,
+            format!("`process` `{}` needs an indented body", proc_name.as_str()),
+            None,
+        );
         return Err(());
-    } // no stmt process is invalid
+    }
 
     let mut stmts = Vec::new();
     loop {
@@ -3801,6 +4127,11 @@ pub unsafe fn try_parse_process_decl(
                     return Err(());
                 }
             };
+        if !line_is_finished(tail, char_end_ptr) {
+            let (_, bad) = skip_whitespaces(tail, char_end_ptr);
+            note_body_fail(fail, bad, "process");
+            return Err(());
+        }
         stmts.push(inner_stmt);
         char_ptr = tail;
     }
@@ -3832,17 +4163,19 @@ pub unsafe fn try_parse_function_decl(
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
-    let (func_name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+    let (func_name, tail) = match try_parse_alphanum(char_ptr, char_end_ptr) {
+        Ok(v) => v,
+        Err(()) => {
+            diagnose(char_ptr, "expected a name after `fun`".to_string(), None);
+            return Err(());
+        }
+    };
     char_ptr = tail;
     let (generic_params, tail) = try_parse_opt_generic_params(char_ptr, char_end_ptr)?;
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
-    let outcome = parse_arg_tuple(char_ptr, char_end_ptr);
-    let (args, tail) = match outcome {
-        Ok(val) => val,
-        Err(_) => return Err(()),
-    };
+    let (args, tail) = parse_arg_tuple(char_ptr, char_end_ptr)?;
     char_ptr = tail;
 
     // Optional return type
@@ -3856,15 +4189,28 @@ pub unsafe fn try_parse_function_decl(
         char_ptr = tail;
         let (ty, tail) = match try_parse_type_expr(char_ptr, char_end_ptr) {
             Ok(val) => val,
-            Err(_) => return Err(()),
+            Err(_) => {
+                diagnose(char_ptr, "expected a return type after `->`".to_string(), None);
+                return Err(());
+            }
         };
         return_type = Some(ty);
         char_ptr = tail;
     }
+    if !line_is_finished(char_ptr, char_end_ptr) {
+        let (_, bad) = skip_whitespaces(char_ptr, char_end_ptr);
+        diagnose(bad, "unexpected token after `fun` header".to_string(), None);
+        return Err(());
+    }
 
-    let (body_ancore_depth, _) = skip_trivia(char_ptr, char_end_ptr);
+    let (body_ancore_depth, body_at) = skip_trivia(char_ptr, char_end_ptr);
     let inbound = anchor_depth < body_ancore_depth;
     if !inbound {
+        diagnose(
+            body_at,
+            format!("`fun` `{}` needs an indented body", func_name.as_str()),
+            None,
+        );
         return Err(());
     }
 
@@ -3885,6 +4231,11 @@ pub unsafe fn try_parse_function_decl(
                     return Err(());
                 }
             };
+        if !line_is_finished(tail, char_end_ptr) {
+            let (_, bad) = skip_whitespaces(tail, char_end_ptr);
+            note_body_fail(fail, bad, "fun");
+            return Err(());
+        }
         stmts.push(inner_stmt);
         char_ptr = tail;
     }
@@ -3912,7 +4263,13 @@ unsafe fn try_parse_impl_method_decl(
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
-    let (func_name, tail) = try_parse_alphanum(char_ptr, char_end_ptr)?;
+    let (func_name, tail) = match try_parse_alphanum(char_ptr, char_end_ptr) {
+        Ok(v) => v,
+        Err(()) => {
+            diagnose(char_ptr, format!("expected a name after `{}`", keyword), None);
+            return Err(());
+        }
+    };
     char_ptr = tail;
     let (generic_params, tail) = try_parse_opt_generic_params(char_ptr, char_end_ptr)?;
     char_ptr = tail;
@@ -3929,13 +4286,29 @@ unsafe fn try_parse_impl_method_decl(
         char_ptr = tail;
         let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
         char_ptr = tail;
-        let (ty, tail) = try_parse_type_expr(char_ptr, char_end_ptr)?;
+        let (ty, tail) = match try_parse_type_expr(char_ptr, char_end_ptr) {
+            Ok(v) => v,
+            Err(()) => {
+                diagnose(char_ptr, "expected a return type after `->`".to_string(), None);
+                return Err(());
+            }
+        };
         return_type = Some(ty);
         char_ptr = tail;
     }
+    if !line_is_finished(char_ptr, char_end_ptr) {
+        let (_, bad) = skip_whitespaces(char_ptr, char_end_ptr);
+        diagnose(bad, format!("unexpected token after `{}` header", keyword), None);
+        return Err(());
+    }
 
-    let (body_ancore_depth, _) = skip_trivia(char_ptr, char_end_ptr);
+    let (body_ancore_depth, body_at) = skip_trivia(char_ptr, char_end_ptr);
     if anchor_depth >= body_ancore_depth {
+        diagnose(
+            body_at,
+            format!("`{}` `{}` needs an indented body", keyword, func_name.as_str()),
+            None,
+        );
         return Err(());
     }
 
@@ -3954,6 +4327,11 @@ unsafe fn try_parse_impl_method_decl(
                     return Err(());
                 }
             };
+        if !line_is_finished(tail, char_end_ptr) {
+            let (_, bad) = skip_whitespaces(tail, char_end_ptr);
+            note_body_fail(fail, bad, keyword);
+            return Err(());
+        }
         stmts.push(inner_stmt);
         char_ptr = tail;
     }
@@ -3985,14 +4363,23 @@ pub unsafe fn try_parse_impl_decl(
     char_ptr = tail;
     let (_, tail) = skip_whitespaces(char_ptr, char_end_ptr);
     char_ptr = tail;
-    let (target, tail) = try_parse_type_expr(char_ptr, char_end_ptr)?;
+    let (target, tail) = match try_parse_type_expr(char_ptr, char_end_ptr) {
+        Ok(v) => v,
+        Err(()) => {
+            diagnose(char_ptr, "expected a target type after `impl`".to_string(), None);
+            return Err(());
+        }
+    };
     if !line_is_finished(tail, char_end_ptr) {
+        let (_, bad) = skip_whitespaces(tail, char_end_ptr);
+        diagnose(bad, "unexpected token after `impl` header".to_string(), None);
         return Err(());
     }
     char_ptr = tail;
 
-    let (body_depth, _) = skip_trivia(char_ptr, char_end_ptr);
+    let (body_depth, body_at) = skip_trivia(char_ptr, char_end_ptr);
     if anchor_depth >= body_depth {
+        diagnose(body_at, "`impl` block needs an indented body".to_string(), None);
         return Err(());
     }
 
@@ -4003,9 +4390,12 @@ pub unsafe fn try_parse_impl_decl(
             break;
         }
         char_ptr = tail;
-        if let Ok((cdecl, tail)) = try_parse_const_decl(char_ptr, char_end_ptr, body_depth)
-            && line_is_finished(tail, char_end_ptr)
-        {
+        if let Ok((cdecl, tail)) = try_parse_const_decl(char_ptr, char_end_ptr, body_depth) {
+            if !line_is_finished(tail, char_end_ptr) {
+                let (_, bad) = skip_whitespaces(tail, char_end_ptr);
+                note_body_fail(fail, bad, "impl");
+                return Err(());
+            }
             items.push(RawImplItem::Const(cdecl));
             char_ptr = tail;
             continue;
@@ -4065,18 +4455,24 @@ pub unsafe fn parse_top_level(
 
         if let Ok((proc_decl, tail)) = try_parse_process_decl(tail, end, depth, &mut fail) {
             char_ptr = tail;
+            fail = None;
+            clear_diagnosis();
             items.push(TopLevelDecl::ProcessStmt(proc_decl));
             continue;
         }
 
         if let Ok((func_decl, tail)) = try_parse_function_decl(tail, end, depth, &mut fail) {
             char_ptr = tail;
+            fail = None;
+            clear_diagnosis();
             items.push(TopLevelDecl::FunctionStmt(func_decl));
             continue;
         }
 
         if let Ok((func_decl, tail)) = try_parse_sequence_decl(tail, end, depth, &mut fail) {
             char_ptr = tail;
+            fail = None;
+            clear_diagnosis();
             items.push(TopLevelDecl::SequenceDecl(func_decl));
             continue;
         }
@@ -4086,60 +4482,87 @@ pub unsafe fn parse_top_level(
         // after any other declaration, char_ptr sits on a newline.
         if let Ok((struct_decl, tail)) = try_parse_struct_decl(tail, end, depth, &mut fail) {
             char_ptr = tail;
+            fail = None;
+            clear_diagnosis();
             items.push(TopLevelDecl::StructDecl(struct_decl));
             continue;
         }
 
         if let Ok((state_decl, tail)) = try_parse_state_decl(tail, end, depth, &mut fail) {
             char_ptr = tail;
+            fail = None;
+            clear_diagnosis();
             items.push(TopLevelDecl::StateDecl(state_decl));
             continue;
         }
 
         if let Ok((enum_decl, tail)) = try_parse_enum_decl(tail, end, depth, &mut fail) {
             char_ptr = tail;
+            fail = None;
+            clear_diagnosis();
             items.push(TopLevelDecl::EnumDecl(enum_decl));
             continue;
         }
 
         if let Ok((graph_decl, tail)) = try_parse_graph_decl(tail, end, depth, &mut fail) {
             char_ptr = tail;
+            fail = None;
+            clear_diagnosis();
             items.push(TopLevelDecl::GraphDecl(graph_decl));
             continue;
         }
 
         if let Ok((extern_decl, tail)) = try_parse_extern_decl(tail, end) {
             char_ptr = tail;
+            fail = None;
+            clear_diagnosis();
             items.push(TopLevelDecl::ExternDecl(extern_decl));
             continue;
         }
 
-        if let Ok((const_decl, tail)) = try_parse_const_decl(tail, end, depth)
-            && line_is_finished(tail, end)
-        {
+        if let Ok((const_decl, tail)) = try_parse_const_decl(tail, end, depth) {
+            if !line_is_finished(tail, end) {
+                let (_, bad) = skip_whitespaces(tail, end);
+                diagnose(bad, "unexpected trailing tokens after `const` declaration".to_string(), None);
+                break;
+            }
             char_ptr = tail;
+            fail = None;
+            clear_diagnosis();
             items.push(TopLevelDecl::ConstDecl(const_decl));
             continue;
         }
 
-        if let Ok((alias_decl, tail)) = try_parse_type_alias_decl(tail, end)
-            && line_is_finished(tail, end)
-        {
+        if let Ok((alias_decl, tail)) = try_parse_type_alias_decl(tail, end) {
+            if !line_is_finished(tail, end) {
+                let (_, bad) = skip_whitespaces(tail, end);
+                diagnose(bad, "unexpected trailing tokens after `type` declaration".to_string(), None);
+                break;
+            }
             char_ptr = tail;
+            fail = None;
+            clear_diagnosis();
             items.push(TopLevelDecl::TypeAliasDecl(alias_decl));
             continue;
         }
 
-        if let Ok((sa, tail)) = try_parse_static_assert(tail, end, depth)
-            && line_is_finished(tail, end)
-        {
+        if let Ok((sa, tail)) = try_parse_static_assert(tail, end, depth) {
+            if !line_is_finished(tail, end) {
+                let (_, bad) = skip_whitespaces(tail, end);
+                diagnose(bad, "unexpected trailing tokens after `@static_assert`".to_string(), None);
+                break;
+            }
             char_ptr = tail;
+            fail = None;
+            clear_diagnosis();
             items.push(TopLevelDecl::StaticAssert(sa));
             continue;
         }
 
         if let Ok((impl_decl, tail)) = try_parse_impl_decl(tail, end, depth, &mut fail) {
             char_ptr = tail;
+            fail = None;
+            clear_diagnosis();
             items.push(TopLevelDecl::ImplDecl(impl_decl));
             continue;
         }
