@@ -6,6 +6,9 @@
 // exactly what the hand-written repetition would have been -- constant bit
 // selects, constant addresses, no residue of the loop at all.
 
+mod common;
+
+use common::Circuit;
 use ddl::diag::SourceMap;
 use ddl::driver::compile_to_verilog;
 use ddl::verilog::EmitOptions;
@@ -230,4 +233,176 @@ fn iterating_something_that_is_neither_says_both_forms() {
     ));
     assert!(text.contains("iterates a range or an array"), "{}", text);
     assert!(text.contains("for i in 0..n"), "{}", text);
+}
+
+#[test]
+fn loop_index_plus_one_does_not_wrap_and_folds_to_constant_slices() {
+    // Regression: `i` was bound as `u1` for `i = 1`, `u2` for `i = 3`, etc.,
+    // so `i + 1` wrapped `1'd1 + 1'd1 == 1'd0` and `2'd3 + 2'd1 == 2'd0`,
+    // silently reading `a[0]` and emitting a dynamic mux chain.
+    let src = concat!(
+        "fun shift_left (inp: [u8; 8], o: out [u8; 8])\n",
+        "  var a: [u8; 8] = inp\n",
+        "  for i in 0..7\n",
+        "    a[i] = a[i + 1]\n",
+        "  a[7] = 8'hFF\n",
+        "  o = a\n",
+    );
+    let v = compile(src);
+    assert!(!v.contains("+:"), "constant `i + 1` should not emit a dynamic part-select:\n{}", v);
+
+    // Pack 8 distinct bytes: elem k = 0x10 + k.
+    let mut packed: u128 = 0;
+    for k in 0..8u128 {
+        packed |= (0x10 + k) << (k * 8);
+    }
+    let mut c = Circuit::new(src, "shift_left");
+    c.set("inp", packed);
+    let out = c.out("o");
+    for k in 0..7u128 {
+        let got = (out >> (k * 8)) & 0xFF;
+        assert_eq!(got, 0x10 + k + 1, "element {} wrong (got {:#x})", k, got);
+    }
+    assert_eq!((out >> (7 * 8)) & 0xFF, 0xFF);
+}
+
+#[test]
+fn loop_index_arithmetic_folds_for_bit_selects_and_slices() {
+    let src = concat!(
+        "fun pick_odd_and_bytes (v: u32, odd: out u4, sum: out u8)\n",
+        "  var acc: u8 = @zeroed()\n",
+        "  var o_bits: u4 = @zeroed()\n",
+        "  for i in 0..4\n",
+        "    acc = acc + @slice(v, i * 8, 8)\n",
+        "    o_bits = o_bits | (@zext(v[2 * i + 1], 4) << i)\n",
+        "  odd = o_bits\n",
+        "  sum = acc\n",
+    );
+    let v = compile(src);
+    assert!(!v.contains("+:"), "folded `i * 8` and `2 * i + 1` should emit constant slices:\n{}", v);
+    for bit in [1, 3, 5, 7] {
+        assert!(v.contains(&format!("v[{}]", bit)), "missing v[{}]:\n{}", bit, v);
+    }
+    for (hi, lo) in [(7, 0), (15, 8), (23, 16), (31, 24)] {
+        assert!(v.contains(&format!("v[{}:{}]", hi, lo)), "missing v[{}:{}]:\n{}", hi, lo, v);
+    }
+
+    let mut c = Circuit::new(src, "pick_odd_and_bytes");
+    // Bytes: 0x0A, 0x14, 0x1E, 0x28 -> sum = 0x64 (100).
+    // Low byte 0x0A = 0b0000_1010 -> bits 1,3 are 1, bits 5,7 are 0 -> odd = 0b0011 = 3.
+    c.set("v", 0x28_1E_14_0A);
+    assert_eq!(c.out("sum"), 0x64);
+    assert_eq!(c.out("odd"), 0b0011);
+}
+
+#[test]
+fn loop_index_bitmask_shift_and_pow_do_not_wrap() {
+    let src = concat!(
+        "fun masks (o_shl: out u8, o_pow: out u8)\n",
+        "  var m1: u8 = @zeroed()\n",
+        "  var m2: u8 = @zeroed()\n",
+        "  for i in 0..8\n",
+        "    m1 = m1 | (1 << i)\n",
+        "    m2 = m2 + (2 ** i)\n",
+        "  o_shl = m1\n",
+        "  o_pow = m2\n",
+    );
+    let c = Circuit::new(src, "masks");
+    assert_eq!(c.out("o_shl"), 0xFF);
+    assert_eq!(c.out("o_pow"), 0xFF);
+}
+
+#[test]
+fn nested_triangular_loop_bounds_fold_from_outer_index() {
+    let src = concat!(
+        "fun tri (o: out u8)\n",
+        "  var acc: u8 = @zeroed()\n",
+        "  for i in 0..4\n",
+        "    for j in (i + 1)..4\n",
+        "      acc = acc + (i + j)\n",
+        "  o = acc\n",
+    );
+    // Pairs (i, j): (0,1)=1, (0,2)=2, (0,3)=3, (1,2)=3, (1,3)=4, (2,3)=5 -> total = 18.
+    let c = Circuit::new(src, "tri");
+    assert_eq!(c.out("o"), 18);
+}
+
+#[test]
+fn negative_folded_indices_and_bounds_are_refused() {
+    // Array read at `i - 1` when `i = 0` must be refused, not wrapped to `a[1]`.
+    let e_read = compile_err(concat!(
+        "fun f (a: [u8; 4], o: out u8)\n",
+        "  var acc: u8 = @zeroed()\n",
+        "  for i in 0..4\n",
+        "    acc = acc + a[i - 1]\n",
+        "  o = acc\n",
+    ));
+    assert!(e_read.contains("must be unsigned"), "{}", e_read);
+
+    // Array write at `i - 1` when `i = 0`.
+    let e_write = compile_err(concat!(
+        "fun f (inp: [u8; 4], o: out [u8; 4])\n",
+        "  var a: [u8; 4] = inp\n",
+        "  for i in 0..4\n",
+        "    a[i - 1] = 8'd0\n",
+        "  o = a\n",
+    ));
+    assert!(e_write.contains("must be unsigned"), "{}", e_write);
+
+    // Bit select at `i - 1` when `i = 0`.
+    let e_bit = compile_err(concat!(
+        "fun f (v: u8, o: out u1)\n",
+        "  var acc: u1 = 1'b0\n",
+        "  for i in 0..4\n",
+        "    acc = acc | v[i - 1]\n",
+        "  o = acc\n",
+    ));
+    assert!(e_bit.contains("must be unsigned"), "{}", e_bit);
+
+    // Negative constant bound via `let` (`k` is `i1` holding `-1`) must be refused,
+    // not silently read as `a[1]` through the `Op::Const` fast path.
+    let e_neg = compile_err("fun f (a: [u8; 4], o: out u8)\n  let k = -1\n  o = a[k]\n");
+    assert!(e_neg.contains("must be unsigned"), "{}", e_neg);
+
+    // Negative nested loop bound `(i - 1)..4` at `i = 0`.
+    let e_bound = compile_err(concat!(
+        "fun f (o: out u8)\n",
+        "  var acc: u8 = @zeroed()\n",
+        "  for i in 0..2\n",
+        "    for j in (i - 1)..2\n",
+        "      acc = acc + 8'd1\n",
+        "  o = acc\n",
+    ));
+    assert!(e_bound.contains("cannot be negative"), "{}", e_bound);
+}
+
+#[test]
+fn unsized_binary_constants_fold_while_sized_hardware_ops_still_wrap() {
+    let src = concat!(
+        "fun f (o_add: out u8, o_neg: out i8, o_div: out i8, o_mod: out i8, o_shr: out i8, o_and: out u8, o_xor: out i8, o_wrap: out u4)\n",
+        "  o_add = 1 + 1\n",
+        "  o_neg = (-4) + (-3)\n",
+        "  o_div = (-7) / 2\n",
+        "  o_mod = (-7) % 2\n",
+        "  o_shr = (-5) >> 1\n",
+        "  o_and = (-1) & 3\n",
+        "  o_xor = (-1) ^ 3\n",
+        "  o_wrap = 4'd15 + 4'd1\n",
+    );
+    let c = Circuit::new(src, "f");
+    assert_eq!(c.out("o_add"), 2);
+    assert_eq!(common::signed(c.out("o_neg"), 8), -7);
+    assert_eq!(common::signed(c.out("o_div"), 8), -3);
+    assert_eq!(common::signed(c.out("o_mod"), 8), -1);
+    assert_eq!(common::signed(c.out("o_shr"), 8), -3);
+    assert_eq!(c.out("o_and"), 3);
+    assert_eq!(common::signed(c.out("o_xor"), 8), -4);
+    assert_eq!(c.out("o_wrap"), 0);
+
+    assert!(compile_err("fun f (o: out u8)\n  o = 1 / 0\n").contains("divides by zero"));
+    assert!(compile_err("fun f (o: out u8)\n  o = 1 << 128\n").contains("overflows 128 bits"));
+    assert!(compile_err("fun f (o: out u8)\n  o = 1 << -1\n").contains("cannot be negative"));
+    assert!(compile_err("fun f (o: out u8)\n  o = 2 ** -1\n").contains("cannot be negative"));
+    // Logical operators still enforce `u1` rather than folding arbitrary ints.
+    assert!(compile_err("fun f (o: out u1)\n  o = 2 && 3\n").contains("u1"));
 }
