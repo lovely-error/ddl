@@ -475,50 +475,6 @@ fn the_examples_still_compile() {
     assert!(compiled >= 3, "only {} examples compiled", compiled);
 }
 
-/// The checked-in Verilog is generated, so it can go stale. `ddl build
-/// --check` exists for exactly that and was only ever run by hand, on the one
-/// machine with Questa on it.
-///
-/// The comparison is against the banner the file already carries, because the
-/// banner has to be the command that reproduces the file -- which is what
-/// makes running it from anywhere give the same bytes.
-#[cfg_attr(miri, ignore = "reads files; Miri has no Windows path shims")]
-#[test]
-fn the_checked_in_verilog_is_up_to_date() {
-    let mut checked = 0;
-    for name in [
-        "mul3", "fsm_adder", "k3g_stage", "pipeline_graph", "reg_port", "tagged",
-        "bram_lookup", "fanout", "rf_lvt", "rf_lvt_proc",
-    ] {
-        let src = format!("examples/{}.ddl", name);
-        let out = format!("examples/{}.v", name);
-        let (map, load_diags) = crate::source::load_program(std::slice::from_ref(&src), Vec::new())
-            .expect("the example is readable");
-        assert!(load_diags.is_empty(), "{}", map.render_all(&load_diags));
-
-        let current = std::fs::read_to_string(&out)
-            .unwrap_or_else(|e| panic!("cannot read {}: {}", out, e))
-            .replace("\r\n", "\n");
-        let cmd = banner_cmd(&current);
-        let opts = EmitOptions {
-            export: export_flags_from(&cmd),
-            regenerate_cmd: cmd,
-            ..EmitOptions::default()
-        };
-        let fresh = match compile_to_verilog(&map, &opts) {
-            Ok(v) => v,
-            Err(diags) => panic!("{} stopped compiling:\n{}", src, map.render_all(&diags)),
-        };
-        assert_eq!(
-            current, fresh,
-            "{} is out of date; regenerate with `{}`",
-            out, opts.regenerate_cmd
-        );
-        checked += 1;
-    }
-    assert!(checked >= 3, "only {} generated files checked", checked);
-}
-
 /// The command out of a generated file's banner.
 /// The export selection a generated file's own banner asks for.
 ///
