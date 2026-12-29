@@ -90,7 +90,7 @@ fn corpus() -> Vec<String> {
         "fun f (o: out u8)\n  var acc: u8 = @zeroed()\n  for i in 0..4\n    acc = acc + 8'd1\n  o = acc\n".into(),
     ];
     // The examples too, when they are beside us -- they are the largest real
-    // programs there are, and the k2g_* ones need a package we may not have.
+    // programs in the repository.
     //
     // Not under Miri, which has no `GetFullPathNameW` and aborts rather than
     // handing back an error. The built-in seeds above cover every declaration

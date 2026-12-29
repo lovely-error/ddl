@@ -434,15 +434,10 @@ fn the_banner_appears_once_for_a_multi_module_file() {
 /// examples/verify.sh against Questa; this catches a compiler change that
 /// stops them building at all.
 ///
-/// The k2g_* ports need `k2g_pkg.ddl`, which is generated into the consumer's
-/// tree by emu/src/ddl_gen.rs and is not part of this repository. Those are
-/// skipped when it is absent.
+/// Every standalone example in `examples/` must keep compiling.
 #[cfg_attr(miri, ignore = "reads files; Miri has no Windows path shims")]
 #[test]
 fn the_examples_still_compile() {
-    let k2g = std::path::PathBuf::from("../KAMASUTRA2G/rtl");
-    let have_pkg = k2g.join("k2g_pkg.ddl").is_file();
-
     let mut compiled = 0;
     for entry in std::fs::read_dir("examples").expect("examples/ is beside Cargo.toml") {
         let path = entry.expect("readable entry").path();
@@ -450,23 +445,13 @@ fn the_examples_still_compile() {
             continue;
         }
         let name = path.file_name().expect("a file").to_string_lossy().to_string();
-        // A types-only file emits no module, and "nothing to emit" is a real
-        // error for a build but not for this one.
-        if name == "k2g_types.ddl" {
-            continue;
-        }
-        if name.starts_with("k2g_") && !have_pkg {
-            continue;
-        }
 
-        let search = if have_pkg { vec![k2g.clone()] } else { Vec::new() };
         let (map, load_diags) =
-            crate::source::load_program(&[path.display().to_string()], search)
+            crate::source::load_program(&[path.display().to_string()], Vec::new())
                 .expect("the example is readable");
         assert!(
             load_diags.is_empty(),
-            "{} has an unresolved import:
-{}",
+            "{} has an unresolved import:\n{}",
             name,
             map.render_all(&load_diags)
         );
@@ -481,14 +466,12 @@ fn the_examples_still_compile() {
             Err(_) => EmitOptions::default(),
         };
         if let Err(diags) = compile_to_verilog(&map, &opts) {
-            panic!("{} stopped compiling:
-{}", name, map.render_all(&diags));
+            panic!("{} stopped compiling:\n{}", name, map.render_all(&diags));
         }
         compiled += 1;
     }
 
-    // An anti-vacuous guard: the standalone examples need nothing external, so
-    // a run that compiled none of them found no examples at all.
+    // An anti-vacuous guard: a run that compiled none of them found no examples at all.
     assert!(compiled >= 3, "only {} examples compiled", compiled);
 }
 
@@ -502,24 +485,14 @@ fn the_examples_still_compile() {
 #[cfg_attr(miri, ignore = "reads files; Miri has no Windows path shims")]
 #[test]
 fn the_checked_in_verilog_is_up_to_date() {
-    let k2g = std::path::PathBuf::from("../KAMASUTRA2G/rtl");
-    let have_pkg = k2g.join("k2g_pkg.ddl").is_file();
-
     let mut checked = 0;
     for name in [
         "mul3", "fsm_adder", "k3g_stage", "pipeline_graph", "reg_port", "tagged",
-        "bram_lookup", "fanout", "k2g_shift", "rf_lvt", "rf_lvt_proc",
-        "k2g_alu",
-        "k2g_decode",
-        "k2g_xstage",
+        "bram_lookup", "fanout", "rf_lvt", "rf_lvt_proc",
     ] {
-        if name.starts_with("k2g_") && !have_pkg {
-            continue;
-        }
         let src = format!("examples/{}.ddl", name);
         let out = format!("examples/{}.v", name);
-        let search = if name.starts_with("k2g_") { vec![k2g.clone()] } else { Vec::new() };
-        let (map, load_diags) = crate::source::load_program(std::slice::from_ref(&src), search)
+        let (map, load_diags) = crate::source::load_program(std::slice::from_ref(&src), Vec::new())
             .expect("the example is readable");
         assert!(load_diags.is_empty(), "{}", map.render_all(&load_diags));
 
@@ -534,8 +507,7 @@ fn the_checked_in_verilog_is_up_to_date() {
         };
         let fresh = match compile_to_verilog(&map, &opts) {
             Ok(v) => v,
-            Err(diags) => panic!("{} stopped compiling:
-{}", src, map.render_all(&diags)),
+            Err(diags) => panic!("{} stopped compiling:\n{}", src, map.render_all(&diags)),
         };
         assert_eq!(
             current, fresh,
@@ -3008,45 +2980,42 @@ fn a_multi_output_call_cannot_recurse() {
     assert!(text.contains("calls itself"), "{}", text);
 }
 
-#[cfg_attr(miri, ignore = "reads files; Miri has no Windows path shims")]
 #[test]
-fn the_verified_alu_and_shifter_can_be_called() {
-    // The reason this feature exists: k2g_alu has five `out` parameters and
-    // k2g_shift has three, so neither was reachable from DDL until now.
-    let k2g = std::path::PathBuf::from("../KAMASUTRA2G/rtl");
-    // The generated package lives in the consumer's tree; skip when it is not
-    // beside us rather than fail spuriously.
-    if !k2g.join("k2g_pkg.ddl").is_file() {
-        return;
-    }
-    // The imports in k2g_alu.ddl and k2g_shift.ddl pull in the types and the
-    // package, so naming those two files is the whole dependency list.
-    let (imported, load_diags) = crate::source::load_program(
-        &["examples/k2g_alu.ddl".into(), "examples/k2g_shift.ddl".into()],
-        vec![k2g],
-    )
-    .expect("the examples are readable");
-    assert!(load_diags.is_empty(), "{}", imported.render_all(&load_diags));
-
-    let src = imported.text().to_string()
-        + concat!(
-            "\nfun both (a: u32, b: u32, t: rdt_e, n: u5, ra: out u32, rs: out u32)\n",
-            "  let (arith, ovf, log_r, cmp_r, un) = k2g_alu(a, b, t, t, ARITH_ADD, LOGIC_AND, CMP_EQ, UNARY_NEG)\n",
-            "  let (sh, bx, bi) = k2g_shift(a, b, n, SHIFT_LL, 5'd0, 5'd8)\n",
-            "  ra = arith\n",
-            "  rs = sh\n",
-        );
-    // `uop_nop` and `uop_fault` ride in on the imports and nothing calls
-    // them, so this source has three roots and the compiler will not pick
-    // between them. Naming `both` says which one the test is about.
-    let v = compile_exporting(&src, &["both"]);
+fn multi_output_helpers_can_be_called_and_inlined() {
+    // Calling multi-`out` functions (five outputs from an ALU helper and three
+    // from a shifter helper) inlines both into a single flat module with no
+    // child instantiations.
+    let src = concat!(
+        "fun alu_unit (a: u32, b: u32, arith: out u32, ovf: out u1, log_r: out u32, cmp_r: out u1, un: out u32)\n",
+        "  let a33 = @zext(a, 33)\n",
+        "  let b33 = @zext(b, 33)\n",
+        "  let sum33 = a33 + b33\n",
+        "  arith = @trunc(sum33, 32)\n",
+        "  ovf = sum33[32]\n",
+        "  log_r = a & b\n",
+        "  cmp_r = a == b\n",
+        "  un = ~a\n",
+        "\n",
+        "fun shift_unit (a: u32, n: u5, shl: out u32, shr: out u32, shra: out u32)\n",
+        "  shl = a << n\n",
+        "  shr = a >> n\n",
+        "  shra = @unsigned(@signed(a) >> n)\n",
+        "\n",
+        "fun both (a: u32, b: u32, n: u5, ra: out u32, rs: out u32)\n",
+        "  let (arith, ovf, log_r, cmp_r, un) = alu_unit(a, b)\n",
+        "  let (shl, shr, shra) = shift_unit(a, n)\n",
+        "  ra = arith ^ log_r ^ un ^ @zext(ovf | cmp_r, 32)\n",
+        "  rs = shl ^ shr ^ shra\n",
+    );
+    let v = compile_exporting(src, &["both"]);
     assert!(v.contains("module both ("), "{}", v);
     // Both helpers were inlined into one module: the ALU's carry-extended
     // adder and the shifter's arithmetic right shift are both present, and
     // there is no hierarchy -- one `module both`, no instantiations.
     assert!(v.contains("a33 + b33"), "{}", v);
     assert!(v.contains(">>>"), "{}", v);
-    assert!(!v.contains("k2g_alu u_"), "{}", v);
+    assert!(!v.contains("alu_unit u_"), "{}", v);
+    assert!(!v.contains("shift_unit u_"), "{}", v);
 }
 
 // ---- an `if` expression that wraps onto the next line ---------------------
