@@ -1816,7 +1816,7 @@ impl<'a> Lowerer<'a> {
     fn retype_literal(konst: u128, have: &Ty, want: &Ty) -> Option<u128> {
         let hw = have.bit_width();
         let is_negative =
-            have.is_signed() && hw < 128 && (konst >> (hw - 1)) & 1 == 1;
+            have.is_signed() && hw > 0 && hw <= 128 && (konst >> (hw - 1)) & 1 == 1;
         if !is_negative {
             return literal_fits(konst, want).then_some(konst);
         }
@@ -1827,7 +1827,7 @@ impl<'a> Lowerer<'a> {
         if ww < hw {
             return None;
         }
-        let sign_bits = !((1u128 << hw) - 1);
+        let sign_bits = if hw >= 128 { 0 } else { !((1u128 << hw) - 1) };
         Some(if ww >= 128 {
             konst | sign_bits
         } else {
@@ -2150,7 +2150,15 @@ fn const_operand(
     }
     let v = lower_expr(low, expr, env, sink)?;
     match low.values[v.0 as usize].op {
-        Op::Const(k) => Some(k),
+        Op::Const(k) => {
+            let ty = low.ty_of(v);
+            let w = ty.bit_width();
+            if ty.is_signed() && w > 0 && w <= 128 && ((k >> (w - 1)) & 1) == 1 {
+                sink.err_span(low.span(at), format!("{} cannot be negative", what));
+                return None;
+            }
+            Some(k)
+        }
         _ => {
             sink.push(
                 Diag::error(
@@ -3668,6 +3676,20 @@ fn splice_path(
                     Ok(k) => Some(k),
                     Err(_) => {
                         let idx = lower_expr(low, index, env, sink)?;
+                        let idx_ty = low.ty_of(idx);
+                        if idx_ty.is_signed() {
+                            sink.push(
+                                Diag::error(
+                                    low.here(),
+                                    format!(
+                                        "an index must be unsigned, found `{}`",
+                                        idx_ty.display()
+                                    ),
+                                )
+                                .with_note("convert with `@unsigned(x)`"),
+                            );
+                            return None;
+                        }
                         match low.values[idx.0 as usize].op {
                             Op::Const(k) => Some(k),
                             _ => {
@@ -3680,20 +3702,6 @@ fn splice_path(
                                         .with_note(
                                             "bind the element first -- `let e = a[i]` -- then assign its parts and write `a[i] = e` back",
                                         ),
-                                    );
-                                    return None;
-                                }
-                                let idx_ty = low.ty_of(idx);
-                                if idx_ty.is_signed() {
-                                    sink.push(
-                                        Diag::error(
-                                            low.here(),
-                                            format!(
-                                                "an index must be unsigned, found `{}`",
-                                                idx_ty.display()
-                                            ),
-                                        )
-                                        .with_note("convert with `@unsigned(x)`"),
                                     );
                                     return None;
                                 }
@@ -4327,16 +4335,6 @@ fn lower_array_index(
     // `Op::Const`. Lowering twice to find that out would double whatever the
     // index expression does on the way.
     let idx = lower_expr(low, &sub.index, env, sink)?;
-    if let Op::Const(k) = low.values[idx.0 as usize].op {
-        return element(low, sink, k);
-    }
-
-    // `a[i]` -- one element, at a computed index, which is a `+:` part-select
-    // whose base is the index scaled by the element width.
-    //
-    // The index is widened first: `i` addressing 32 elements is 5 bits and the
-    // base it has to produce is 10, so scaling in the index's own width would
-    // shift the top of it off.
     let idx_ty = low.ty_of(idx);
     if idx_ty.is_signed() {
         sink.push(
@@ -4348,6 +4346,16 @@ fn lower_array_index(
         );
         return None;
     }
+    if let Op::Const(k) = low.values[idx.0 as usize].op {
+        return element(low, sink, k);
+    }
+
+    // `a[i]` -- one element, at a computed index, which is a `+:` part-select
+    // whose base is the index scaled by the element width.
+    //
+    // The index is widened first: `i` addressing 32 elements is 5 bits and the
+    // base it has to produce is 10, so scaling in the index's own width would
+    // shift the top of it off.
     let addr_w = u32::BITS - (n * w - 1).leading_zeros();
     let idx_w = idx_ty.bit_width();
 
@@ -4471,6 +4479,17 @@ fn lower_subscript(
     }
 
     let idx = lower_expr(low, &sub.index, env, sink)?;
+    let idx_ty = low.ty_of(idx);
+    if idx_ty.is_signed() {
+        sink.push(
+            Diag::error(
+                low.here(),
+                format!("an index must be unsigned, found `{}`", idx_ty.display()),
+            )
+            .with_note("convert with `@unsigned(x)`"),
+        );
+        return None;
+    }
 
     // An index that folded to a constant is still a single bit. `const_eval`
     // above works on the syntax, so it misses a constant parameter and misses
@@ -5104,46 +5123,10 @@ fn lower_builtin(
         // Folding it here into a signed literal that is still unsized lets it
         // take its partner's type the way any other literal does, and
         // `retype_literal` extends the sign along with the value.
-        let negating_a_literal = matches!(op, Neg)
-            && low.values[arg.0 as usize].unsized_literal
-            && matches!(low.values[arg.0 as usize].op, Op::Const(_));
-        if negating_a_literal {
-            let Op::Const(bits) = low.values[arg.0 as usize].op else {
-                unreachable!("guarded above")
-            };
-            if bits == 0 {
-                return Some(arg);
-            }
-            // Negating one of these again gives a positive number back, so it
-            // becomes an ordinary unsized literal and adapts like any other.
-            // Without this `- -4` folded the bit pattern as a magnitude and
-            // came out as -4 a second time.
-            let w = ty.bit_width();
-            let already_negative = ty.is_signed() && w < 128 && (bits >> (w - 1)) & 1 == 1;
-            if already_negative {
-                let low_bits = if w >= 128 { u128::MAX } else { (1u128 << w) - 1 };
-                let magnitude = 0u128.wrapping_sub(bits) & low_bits;
-                let id = low.emit(Ty::UInt(ty::bits_for(magnitude)), Op::Const(magnitude));
-                low.mark_unsized_literal(id);
-                return Some(id);
-            }
-            let magnitude = bits;
-            // The narrowest signed width that holds -magnitude: one more bit
-            // than magnitude - 1 needs, because the negative range reaches one
-            // further than the positive one.
-            let w = (128 - (magnitude - 1).leading_zeros()) + 1;
-            if w > 128 {
-                sink.err_span(
-                    low.here(),
-                    format!("literal -{} does not fit in 128 bits", magnitude),
-                );
-                return None;
-            }
-            let low_bits = if w >= 128 { u128::MAX } else { (1u128 << w) - 1 };
-            let pattern = 0u128.wrapping_sub(magnitude) & low_bits;
-            let id = low.emit(Ty::SInt(w), Op::Const(pattern));
-            low.mark_unsized_literal(id);
-            return Some(id);
+        if matches!(op, Neg)
+            && let Some(val) = UnsizedInt::from_value(&low.values[arg.0 as usize])
+        {
+            return val.negate().emit(low, sink);
         }
 
         let (un, out_ty) = match op {
@@ -5219,6 +5202,26 @@ fn lower_builtin(
         return Some(low.emit(Ty::BOOL, Op::Cmp { op: cmp, lhs: l, rhs: r }));
     }
 
+    // Two unsized literals (including unrolled `for` indices like `i + 1` or
+    // `1 << i`) live in the mathematical domain rather than a fixed hardware
+    // width. Lowering them through the hardware path below operated at their
+    // minimal provisional widths (`u1` for `i = 1`, `u2` for `i = 3`, ...),
+    // silently wrapping `i + 1` to `0` and `1 << i` to `0`, and turning
+    // constant indices like `arr[i + 1]` into dynamic muxes.
+    if let (Some(a), Some(b)) = (
+        UnsizedInt::from_value(&low.values[lhs.0 as usize]),
+        UnsizedInt::from_value(&low.values[rhs.0 as usize]),
+    ) && let Some(res) = fold_unsized_binop(op, a, b)
+    {
+        return match res {
+            Ok(val) => val.emit(low, sink),
+            Err(msg) => {
+                sink.err_span(low.here(), msg);
+                None
+            }
+        };
+    }
+
     // A shift's operands are independent, so only the value side matters.
     let operands_are_independent = matches!(op, Shl | Shr);
     if !operands_are_independent {
@@ -5280,6 +5283,172 @@ fn lower_builtin(
         }
     };
     Some(low.emit(out_ty, Op::Bin { op: bin, lhs, rhs }))
+}
+
+/// Exact signed integer used to fold operations on unsized compile-time
+/// literals (`neg == false` is `+mag`, `neg == true` with `mag > 0` is `-mag`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnsizedInt {
+    neg: bool,
+    mag: u128,
+}
+
+impl UnsizedInt {
+    fn from_value(def: &ValueDef) -> Option<Self> {
+        if !def.unsized_literal {
+            return None;
+        }
+        let Op::Const(bits) = def.op else {
+            return None;
+        };
+        if bits == 0 {
+            return Some(Self { neg: false, mag: 0 });
+        }
+        let w = def.ty.bit_width();
+        let is_neg = def.ty.is_signed() && w > 0 && w <= 128 && ((bits >> (w - 1)) & 1) == 1;
+        if is_neg {
+            let low_bits = if w >= 128 { u128::MAX } else { (1u128 << w) - 1 };
+            let mag = 0u128.wrapping_sub(bits) & low_bits;
+            Some(Self { neg: true, mag })
+        } else {
+            Some(Self { neg: false, mag: bits })
+        }
+    }
+
+    fn emit(self, low: &mut Lowerer, sink: &mut DiagSink) -> Option<ValueId> {
+        if !self.neg || self.mag == 0 {
+            let id = low.emit(Ty::UInt(ty::bits_for(self.mag)), Op::Const(self.mag));
+            low.mark_unsized_literal(id);
+            return Some(id);
+        }
+        // The narrowest signed width that holds `-self.mag`: one more bit
+        // than `self.mag - 1` needs, because the negative range reaches one
+        // further than the positive one.
+        let w = (128 - (self.mag - 1).leading_zeros()) + 1;
+        if w > 128 {
+            sink.err_span(
+                low.here(),
+                format!("literal -{} does not fit in 128 bits", self.mag),
+            );
+            return None;
+        }
+        let low_bits = if w >= 128 { u128::MAX } else { (1u128 << w) - 1 };
+        let pattern = 0u128.wrapping_sub(self.mag) & low_bits;
+        let id = low.emit(Ty::SInt(w), Op::Const(pattern));
+        low.mark_unsized_literal(id);
+        Some(id)
+    }
+
+    fn negate(self) -> Self {
+        if self.mag == 0 {
+            Self { neg: false, mag: 0 }
+        } else {
+            Self { neg: !self.neg, mag: self.mag }
+        }
+    }
+
+    fn add(self, other: Self) -> Result<Self, &'static str> {
+        if self.neg == other.neg {
+            let mag = self
+                .mag
+                .checked_add(other.mag)
+                .ok_or("constant expression overflows 128 bits")?;
+            Ok(Self { neg: self.neg && mag != 0, mag })
+        } else if self.mag >= other.mag {
+            let mag = self.mag - other.mag;
+            Ok(Self { neg: self.neg && mag != 0, mag })
+        } else {
+            let mag = other.mag - self.mag;
+            Ok(Self { neg: other.neg && mag != 0, mag })
+        }
+    }
+}
+
+/// Evaluates an integer binary operator on two unsized compile-time literals
+/// in the mathematical domain (matching `ty::fold`). Returns `None` for
+/// operators like `&&`/`||` that keep their boolean type check.
+fn fold_unsized_binop(
+    op: BuiltinOp,
+    a: UnsizedInt,
+    b: UnsizedInt,
+) -> Option<Result<UnsizedInt, &'static str>> {
+    use BuiltinOp::*;
+    Some(match op {
+        Add => a.add(b),
+        Sub => a.add(b.negate()),
+        Mul => match a.mag.checked_mul(b.mag) {
+            Some(mag) => Ok(UnsizedInt { neg: (a.neg != b.neg) && mag != 0, mag }),
+            None => Err("constant expression overflows 128 bits"),
+        },
+        Div => match a.mag.checked_div(b.mag) {
+            Some(mag) => Ok(UnsizedInt { neg: (a.neg != b.neg) && mag != 0, mag }),
+            None => Err("constant expression divides by zero"),
+        },
+        Mod => match a.mag.checked_rem(b.mag) {
+            Some(mag) => Ok(UnsizedInt { neg: a.neg && mag != 0, mag }),
+            None => Err("constant expression divides by zero"),
+        },
+        Pow => {
+            if b.neg {
+                Err("constant exponent cannot be negative")
+            } else if let Ok(exp) = u32::try_from(b.mag) {
+                match a.mag.checked_pow(exp) {
+                    Some(mag) => Ok(UnsizedInt {
+                        neg: a.neg && (exp % 2 == 1) && mag != 0,
+                        mag,
+                    }),
+                    None => Err("constant expression overflows 128 bits"),
+                }
+            } else {
+                Err("constant expression overflows 128 bits")
+            }
+        }
+        Shl => {
+            if b.neg {
+                Err("shift amount cannot be negative")
+            } else if a.mag == 0 {
+                Ok(UnsizedInt { neg: false, mag: 0 })
+            } else if b.mag > a.mag.leading_zeros() as u128 {
+                Err("constant shift overflows 128 bits")
+            } else {
+                Ok(UnsizedInt { neg: a.neg, mag: a.mag << (b.mag as u32) })
+            }
+        }
+        Shr => {
+            if b.neg {
+                Err("shift amount cannot be negative")
+            } else if !a.neg {
+                let mag = if b.mag >= 128 { 0 } else { a.mag >> (b.mag as u32) };
+                Ok(UnsizedInt { neg: false, mag })
+            } else if b.mag >= 128 {
+                Ok(UnsizedInt { neg: true, mag: 1 })
+            } else {
+                let shift = b.mag as u32;
+                let q = a.mag >> shift;
+                let rem = if shift == 0 { 0 } else { a.mag & ((1u128 << shift) - 1) };
+                Ok(UnsizedInt { neg: true, mag: if rem != 0 { q + 1 } else { q } })
+            }
+        }
+        And | Or | Xor => {
+            let a_bits = if a.neg { 0u128.wrapping_sub(a.mag) } else { a.mag };
+            let b_bits = if b.neg { 0u128.wrapping_sub(b.mag) } else { b.mag };
+            let (r_bits, r_neg) = match op {
+                And => (a_bits & b_bits, a.neg & b.neg),
+                Or => (a_bits | b_bits, a.neg | b.neg),
+                Xor => (a_bits ^ b_bits, a.neg ^ b.neg),
+                _ => unreachable!(),
+            };
+            if !r_neg {
+                Ok(UnsizedInt { neg: false, mag: r_bits })
+            } else {
+                match (!r_bits).checked_add(1) {
+                    Some(mag) => Ok(UnsizedInt { neg: true, mag }),
+                    None => Err("constant expression overflows 128 bits"),
+                }
+            }
+        }
+        _ => return None,
+    })
 }
 
 /// `(value, constant)` argument pair shared by `@zext`/`@sext`/`@trunc`/`@rep`.
