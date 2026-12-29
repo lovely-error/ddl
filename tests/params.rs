@@ -164,7 +164,8 @@ fn an_unrecognised_pipe_qualifier_is_refused() {
         "  @send(dst, w)
 ",
     ));
-    assert!(text.contains("expected a top-level"), "{}", text);
+    assert!(text.contains("expected `,` or `)` after parameter"), "{}", text);
+    assert!(text.contains("t.ddl:1:47"), "{}", text);
 }
 
 #[test]
