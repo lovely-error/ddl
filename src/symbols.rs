@@ -716,7 +716,9 @@ fn build_enum_shell_quiet(decl: &EnumDecl, syms: &Symbols) -> Result<EnumShell, 
         None => needed_width,
         Some(t) => {
             let declared = crate::ty::resolve_type_expr(t, syms).map_err(|_| ())?;
-            let declared_width = declared.bit_width();
+            let Ty::UInt(declared_width) = declared else {
+                return Err(());
+            };
             if declared_width < needed_width {
                 return Err(());
             }
@@ -791,7 +793,21 @@ fn build_enum_shell(decl: &EnumDecl, syms: &Symbols, sink: &mut DiagSink) -> Opt
                     return None;
                 }
             };
-            let declared_width = declared.bit_width();
+            let Ty::UInt(declared_width) = declared else {
+                let span = sink.map().span_of(&decl.name);
+                sink.push(
+                    Diag::error(
+                        span,
+                        format!(
+                            "enum `{}` tag type must be unsigned (`uN`), found `{}`",
+                            name,
+                            declared.display()
+                        ),
+                    )
+                    .with_note("use an unsigned width like `u2` or `u8`, or omit the tag type to infer it"),
+                );
+                return None;
+            };
             let holds_every_variant = declared_width >= needed_width;
             if !holds_every_variant {
                 let span = sink.map().span_of(&decl.name);

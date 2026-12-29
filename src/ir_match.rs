@@ -97,7 +97,14 @@ pub fn plan_match(
         None => (total_width, 0),
     };
 
-    let mut covered: Vec<String> = Vec::new();
+    let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let uncovered_variants = |covered: &std::collections::HashSet<String>| -> Vec<&str> {
+        variants
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .filter(|n| !covered.contains(*n))
+            .collect()
+    };
     let mut saw_value_catch_all = false;
     let mut saw_unreachable = false;
     // `match` itself carries no span, so the first pattern stands in for it.
@@ -130,21 +137,26 @@ pub fn plan_match(
             return None;
         }
 
-        // `_ => @unreachable` declares that the remaining bit patterns cannot
-        // occur. That is what SystemVerilog's `unique case` asserts, and it is
-        // what lets a sparse enum be matched on exhaustively by name: the
-        // author states the undeclared patterns are impossible, so which arm
-        // would serve them stops being a question anyone can answer wrongly.
-        // Synthesis is free to treat them as don't-care.
         let declares_rest_impossible =
             matches!(&case.rhs, PrecResExpr::Builtin(BuiltinOp::Unreachable));
         if declares_rest_impossible {
-            let is_catch_all =
-                matches!(&case.binding_patterns[0], BindingPattern::Alphanum(_));
-            if !is_catch_all {
+            let BindingPattern::Alphanum(catch_span) = &case.binding_patterns[0] else {
                 sink.err_span(
                     match_span,
                     "`@unreachable` belongs on a `_` arm, not on a named variant",
+                );
+                return None;
+            };
+            if uncovered_variants(&covered).is_empty() {
+                sink.push(
+                    Diag::error(
+                        low.span_of(catch_span),
+                        format!(
+                            "this arm is unreachable: every variant of `{}` is already covered",
+                            enum_name
+                        ),
+                    )
+                    .with_note("enum values can only hold declared variants; omit the `_` arm"),
                 );
                 return None;
             }
@@ -194,7 +206,20 @@ pub fn plan_match(
             return None;
         }
 
-        let labels = if catch_all_binding.is_some() {
+        let labels = if let Some(ref catch_span) = catch_all_binding {
+            if uncovered_variants(&covered).is_empty() {
+                sink.push(
+                    Diag::error(
+                        low.span_of(catch_span),
+                        format!(
+                            "this arm is unreachable: every variant of `{}` is already covered",
+                            enum_name
+                        ),
+                    )
+                    .with_note("enum values can only hold declared variants; omit the catch-all arm"),
+                );
+                return None;
+            }
             saw_value_catch_all = true;
             Vec::new()
         } else {
@@ -222,8 +247,7 @@ pub fn plan_match(
                     );
                     return None;
                 }
-                let already_covered = covered.contains(&variant);
-                if already_covered {
+                if !covered.insert(variant.clone()) {
                     sink.err_at(base, format!("`{}` is matched twice", variant));
                     return None;
                 }
@@ -232,7 +256,6 @@ pub fn plan_match(
                     .find(|(n, _)| *n == variant)
                     .map(|(_, d)| *d)
                     .expect("checked above");
-                covered.push(variant);
                 labels.push(discriminant);
             }
             labels
@@ -280,15 +303,10 @@ pub fn plan_match(
         return None;
     }
 
-    // `@unreachable` waives the bit-pattern requirement but not the variant
-    // one: a variant the author declared is a value that can occur.
-    let covers_every_variant = covered.len() == variants.len();
-    if !saw_value_catch_all && !covers_every_variant {
-        let missing: Vec<&str> = variants
-            .iter()
-            .map(|(n, _)| n.as_str())
-            .filter(|n| !covered.iter().any(|c| c == n))
-            .collect();
+    // An enum value can only hold one of its declared variants, so covering
+    // every declared variant is exhaustive regardless of tag width.
+    let missing = uncovered_variants(&covered);
+    if !saw_value_catch_all && !missing.is_empty() {
         sink.push(
             Diag::error(
                 match_span,
@@ -297,35 +315,6 @@ pub fn plan_match(
             // Combinational logic has no memory, so an unmatched value would
             // have to hold its previous output -- that is a latch.
             .with_note("add the missing arms or a `_` catch-all; a partial match would be a latch"),
-        );
-        return None;
-    }
-
-    // Covering every VARIANT is not the same as covering every bit pattern.
-    // A sparse enum -- fewer variants than its tag can hold -- leaves values
-    // that match no arm, and the hardware can present them however the
-    // declared type reads.
-    //
-    // Without this check the last arm silently became the fallback, so
-    // reordering arms that were otherwise equivalent changed what an
-    // undeclared pattern produced. Requiring a `_` makes that choice explicit
-    // and independent of the order the arms happen to be written in.
-    let pattern_count: u128 = if tag_width >= 127 { u128::MAX } else { 1u128 << tag_width };
-    let tag_is_fully_populated = (variants.len() as u128) == pattern_count;
-    let rest_is_accounted_for = saw_value_catch_all || saw_unreachable;
-    if !rest_is_accounted_for && !tag_is_fully_populated {
-        let spare = pattern_count - variants.len() as u128;
-        sink.push(
-            Diag::error(
-                match_span,
-                format!(
-                    "`match` covers every variant of `{}`, but its {}-bit tag has {} pattern(s) that name no variant",
-                    enum_name, tag_width, spare
-                ),
-            )
-            .with_note(
-                "add `_ =>` with a value, or `_ => @unreachable` if those patterns cannot occur; without one the last arm becomes the fallback, and reordering the arms would change the result",
-            ),
         );
         return None;
     }

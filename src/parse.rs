@@ -265,6 +265,12 @@ pub enum PrecResExpr {
     },
     /// `@width(T)` -- compile-time bit width of a type.
     WidthOf(Box<PrecTypeExpr>),
+    /// `@try_cast(EnumType, expr)` -- fallibly validate raw integer bits into a
+    /// unit enum, yielding `(enum_val, valid)`.
+    TryCast {
+        ty: Box<PrecTypeExpr>,
+        arg: Box<PrecResExpr>,
+    },
 }
 type IndirectPrecResExpr = Box<PrecResExpr>;
 
@@ -434,6 +440,11 @@ pub enum BuiltinOp {
     Select,
     /// `@cast(x)`: reinterpret the bits as the type the context expects.
     Cast,
+    /// Compiler-internal placeholder initializer for synthetic method-return
+    /// slots (`__sN_ret`) created during state-method flattening; never parsed
+    /// from DDL source, so user `@zeroed()` can reject enums without blocking
+    /// `state` methods that return `Option<T>` or an enum via early `return`.
+    UninitReturn,
     // Unary arithmetic.
     Neg,
     // Width and signedness casts: @zext(x, N), @sext(x, N), @trunc(x, N),
@@ -921,6 +932,14 @@ pub unsafe fn resolve_precedence(char_ptr: *const u8, expr: &RawExpr) -> Result<
         RawExpr::WidthOf(ty) => {
             let resolved = resolve_type(char_ptr, ty)?;
             Ok(PrecResExpr::WidthOf(Box::new(resolved)))
+        }
+        RawExpr::TryCast { ty, arg } => {
+            let ty = resolve_type(char_ptr, ty)?;
+            let arg = resolve_precedence(char_ptr, arg)?;
+            Ok(PrecResExpr::TryCast {
+                ty: Box::new(ty),
+                arg: Box::new(arg),
+            })
         }
     }
 }

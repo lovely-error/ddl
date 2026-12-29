@@ -665,6 +665,10 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                         }
                     }
                     PrecResExpr::WidthOf(t) => walk_ty(owner, t, rec),
+                    PrecResExpr::TryCast { ty, arg } => {
+                        walk_ty(owner, ty, rec);
+                        walk_expr(owner, arg, rec);
+                    }
                     PrecResExpr::Literal(_)
                     | PrecResExpr::Builtin(_)
                     | PrecResExpr::DotVariant(_) => {}
@@ -910,6 +914,10 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                         }
                     }
                     PrecResExpr::WidthOf(t) => collect_edges_ty(owner, t, out),
+                    PrecResExpr::TryCast { ty, arg } => {
+                        collect_edges_ty(owner, ty, out);
+                        collect_edges_expr(owner, arg, out);
+                    }
                     _ => {}
                 }
             }
@@ -1208,6 +1216,10 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                     }
                 }
                 PrecResExpr::WidthOf(t) => check_ty(t, sink),
+                PrecResExpr::TryCast { ty, arg } => {
+                    check_ty(ty, sink);
+                    check_expr(arg, sink);
+                }
                 _ => {}
             }
         }
@@ -2245,6 +2257,17 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                         type_env.insert(bname, ty);
                     }
                 } else if d.names().len() == 2
+                    && let Some(PrecResExpr::TryCast { ty, .. }) = &d.assign_val
+                {
+                    type_env.insert(
+                        anumspan_to_str(&d.names()[0]).to_string(),
+                        (**ty).clone(),
+                    );
+                    type_env.insert(
+                        anumspan_to_str(&d.names()[1]).to_string(),
+                        PrecTypeExpr::Ident(AlphanumSpan::new("u1")),
+                    );
+                } else if d.names().len() == 2
                     && let Some(PrecResExpr::Call { base, args }) = &d.assign_val
                 {
                     match &**base {
@@ -2394,6 +2417,10 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
     ) -> PrecResExpr {
         match expr {
             PrecResExpr::WidthOf(ty) => PrecResExpr::WidthOf(Box::new(self.rewrite_type(ty))),
+            PrecResExpr::TryCast { ty, arg } => PrecResExpr::TryCast {
+                ty: Box::new(self.rewrite_type(ty)),
+                arg: Box::new(self.rewrite_expr(arg, None, type_env)),
+            },
             PrecResExpr::Turbofish { base, args } => {
                 if let PrecResExpr::Ref(name) = &**base {
                     let tname = anumspan_to_str(name);
@@ -4030,6 +4057,10 @@ fn collect_backticks_expr(expr: &PrecResExpr, out: &mut Vec<AlphanumSpan>) {
             collect_backticks_expr(&sp.right, out);
         }
         PrecResExpr::WidthOf(t) => collect_backticks_ty(t, out),
+        PrecResExpr::TryCast { ty, arg } => {
+            collect_backticks_ty(ty, out);
+            collect_backticks_expr(arg, out);
+        }
         _ => {}
     }
 }
@@ -4157,6 +4188,10 @@ fn check_expr_backticks_scoped(
             }
         }
         PrecResExpr::WidthOf(t) => check_ty_backticks_scoped(t, allowed, kinds, owner, sink),
+        PrecResExpr::TryCast { ty, arg } => {
+            check_ty_backticks_scoped(ty, allowed, kinds, owner, sink);
+            check_expr_backticks_scoped(arg, allowed, kinds, owner, sink);
+        }
         _ => {}
     }
 }
@@ -4290,6 +4325,10 @@ fn infer_local_func_param_kinds(
                 }
             }
             PrecResExpr::WidthOf(t) => walk_t(t, at, ac),
+            PrecResExpr::TryCast { ty, arg } => {
+                walk_t(ty, at, ac);
+                walk_e(arg, at, ac);
+            }
             _ => {}
         }
     }
@@ -4468,6 +4507,10 @@ fn rewrite_assoc_expr(
             rewrite_assoc_stmts(&mut b.components, map, &mut inner);
         }
         PrecResExpr::WidthOf(t) => rewrite_assoc_ty(t, map, shadowed),
+        PrecResExpr::TryCast { ty, arg } => {
+            rewrite_assoc_ty(ty, map, shadowed);
+            rewrite_assoc_expr(arg, map, shadowed);
+        }
         _ => {}
     }
 }
@@ -4657,6 +4700,10 @@ fn subst_expr(
                 .collect(),
         }),
         PrecResExpr::WidthOf(t) => PrecResExpr::WidthOf(Box::new(subst_type(t, ty_map, const_map))),
+        PrecResExpr::TryCast { ty, arg } => PrecResExpr::TryCast {
+            ty: Box::new(subst_type(ty, ty_map, const_map)),
+            arg: Box::new(subst_expr(arg, ty_map, const_map)),
+        },
         PrecResExpr::Literal(_) | PrecResExpr::Builtin(_) | PrecResExpr::DotVariant(_) => {
             expr.clone()
         }

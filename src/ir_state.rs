@@ -965,6 +965,10 @@ impl<'a, 'b> Flattener<'a, 'b> {
                 ctx.pop_scope();
                 PrecResExpr::StmtBlock(StmtBlock { components: comps })
             }
+            PrecResExpr::TryCast { ty, arg } => PrecResExpr::TryCast {
+                ty: ty.clone(),
+                arg: Box::new(self.lower_expr(arg, ctx, pre)),
+            },
             PrecResExpr::Literal(_)
             | PrecResExpr::Builtin(_)
             | PrecResExpr::DotVariant(_)
@@ -1206,7 +1210,7 @@ impl<'a, 'b> Flattener<'a, 'b> {
                     binding: VarBindingKind::PlainName(AlphanumSpan::new(rname.as_str())),
                     ty_expr: Some(rt.clone()),
                     assign_val: Some(PrecResExpr::Call {
-                        base: Box::new(PrecResExpr::Builtin(BuiltinOp::Zeroed)),
+                        base: Box::new(PrecResExpr::Builtin(BuiltinOp::UninitReturn)),
                         args: Vec::new(),
                     }),
                 }));
@@ -1264,7 +1268,7 @@ impl<'a, 'b> Flattener<'a, 'b> {
                     binding: VarBindingKind::PlainName(AlphanumSpan::new(rname.as_str())),
                     ty_expr: Some(rt.clone()),
                     assign_val: Some(PrecResExpr::Call {
-                        base: Box::new(PrecResExpr::Builtin(BuiltinOp::Zeroed)),
+                        base: Box::new(PrecResExpr::Builtin(BuiltinOp::UninitReturn)),
                         args: Vec::new(),
                     }),
                 }));
@@ -1401,9 +1405,9 @@ impl<'a, 'b> Flattener<'a, 'b> {
                 self.find_bram_read_in_expr(state_name, &sub.base)
                     .or_else(|| self.find_bram_read_in_expr(state_name, &sub.index))
             }
-            PrecResExpr::FieldAccess { base, .. } | PrecResExpr::Path { base, .. } => {
-                self.find_bram_read_in_expr(state_name, base)
-            }
+            PrecResExpr::FieldAccess { base, .. }
+            | PrecResExpr::Path { base, .. }
+            | PrecResExpr::TryCast { arg: base, .. } => self.find_bram_read_in_expr(state_name, base),
             PrecResExpr::Call { base, args } => self
                 .find_bram_read_in_expr(state_name, base)
                 .or_else(|| {

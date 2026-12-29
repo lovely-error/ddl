@@ -43,12 +43,14 @@ process k3g_stage (iops: buffer in in_item_t, uops: buffer out out_item_t)
 
     -- A fixed-format expansion, not a decode: unpack known fields and hand them
     -- on. The input stays in its buffer until the output accepts the expansion.
-    var out: out_item_t = @zeroed()
-    out.epoch = item.epoch
-    out.kind = item.kind
-    out.dst = item.dst
-    out.src = item.src
-    out.imm = {16'd0, item.imm}
+    var out: out_item_t = out_item_t(
+      item.epoch,
+      item.kind,
+      item.dst,
+      item.src,
+      {16'd0, item.imm},
+      1'b0,
+    )
 
     match item.kind
       .K_LOAD | .K_STORE =>

@@ -88,6 +88,7 @@ impl Resolver<'_> {
             PrecResExpr::Path { base, .. } => self.expr(base, scope),
             PrecResExpr::Turbofish { base, .. } => self.expr(base, scope),
             PrecResExpr::DotVariant(_) | PrecResExpr::WidthOf(_) => {}
+            PrecResExpr::TryCast { arg, .. } => self.expr(arg, scope),
             PrecResExpr::SubscriptAccess(s) => {
                 self.expr(&mut s.base, scope);
                 self.expr(&mut s.index, scope);

@@ -215,6 +215,7 @@ pub fn contains_barrier(stmt: &PrecResInnerStmt) -> bool {
             }
             PrecResExpr::StmtBlock(b) => b.components.iter().any(contains_barrier),
             PrecResExpr::FieldAccess { base, .. } => in_expr(base),
+            PrecResExpr::TryCast { arg, .. } => in_expr(arg),
             PrecResExpr::SubscriptAccess(s) => in_expr(&s.base) || in_expr(&s.index),
             PrecResExpr::Splice(parts) => parts.iter().any(in_expr),
             _ => false,
@@ -379,6 +380,10 @@ impl Hoister<'_> {
             PrecResExpr::FieldAccess { base, field_name } => PrecResExpr::FieldAccess {
                 base: Box::new(self.expr(base, pre)),
                 field_name: field_name.clone(),
+            },
+            PrecResExpr::TryCast { ty, arg } => PrecResExpr::TryCast {
+                ty: ty.clone(),
+                arg: Box::new(self.expr(arg, pre)),
             },
             PrecResExpr::Call { base, args } => PrecResExpr::Call {
                 base: Box::new(self.expr(base, pre)),
@@ -1133,6 +1138,7 @@ pub fn reads_of(stmt: &PrecResInnerStmt, out: &mut HashSet<String>) {
                 }
             }
             PrecResExpr::FieldAccess { base, .. } => in_expr(base, out),
+            PrecResExpr::TryCast { arg, .. } => in_expr(arg, out),
             PrecResExpr::SubscriptAccess(s) => {
                 in_expr(&s.base, out);
                 in_expr(&s.index, out);
