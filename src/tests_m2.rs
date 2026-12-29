@@ -1466,8 +1466,8 @@ fn a_var_in_a_process_becomes_a_register() {
         "    c = c + 8'd1\n",
         "  let _s = @try_send(o, c)\n",
     ));
-    assert!(v.contains("reg [7:0] c;"), "{}", v);
-    assert!(v.contains("c <= 8'd7;"), "reset value from the declaration:\n{}", v);
+    assert!(v.contains("reg [7:0] v_c;"), "{}", v);
+    assert!(v.contains("v_c <= 8'd7;"), "reset value from the declaration:\n{}", v);
 }
 
 #[test]
@@ -1479,7 +1479,7 @@ fn an_unassigned_register_keeps_its_value() {
         PROC_IN,
         concat!("  if go then\n", "    c = c + 8'd1\n", "  let _s = @try_send(o, c)\n")
     ));
-    assert!(v.contains("? (c + 8'd1) : c"), "{}", v);
+    assert!(v.contains("? (v_c + 8'd1) : v_c"), "{}", v);
 }
 
 /// Reads see the value at the start of the cycle plus whatever the body has
@@ -1494,7 +1494,7 @@ fn a_register_read_sees_earlier_assignments_in_the_same_cycle() {
         concat!("  let _s = @try_send(o, c)\n", "  if go then\n", "    c = c + 8'd1\n")
     ));
     // Sent first: what leaves is the registered value, untouched.
-    assert!(before.contains("? c : o_e0"), "{}", before);
+    assert!(before.contains("? v_c : v_o_e0"), "{}", before);
 
     let after = compile(&format!(
         "{}{}",
@@ -1502,8 +1502,8 @@ fn a_register_read_sees_earlier_assignments_in_the_same_cycle() {
         concat!("  if go then\n", "    c = c + 8'd1\n", "  let _s = @try_send(o, c)\n")
     ));
     // Sent after: what leaves is what will be clocked in.
-    assert!(!after.contains("? c : o_e0"), "{}", after);
-    assert!(after.contains("(c + 8'd1)"), "{}", after);
+    assert!(!after.contains("? v_c : v_o_e0"), "{}", after);
+    assert!(after.contains("(v_c + 8'd1)"), "{}", after);
 }
 
 #[test]
@@ -1519,7 +1519,7 @@ fn a_register_can_hold_a_struct_and_be_updated_field_by_field() {
         ),
         UOP
     ));
-    assert!(v.contains("reg [14:0] acc;"), "{}", v);
+    assert!(v.contains("reg [14:0] v_acc;"), "{}", v);
     assert!(v.contains("always @(posedge clk)"), "{}", v);
 }
 
@@ -1537,7 +1537,7 @@ fn an_enum_register_resets_to_its_named_variant() {
         "    st = S_DONE\n",
         "  let _s = @try_send(o, st)\n",
     ));
-    assert!(v.contains("st <= 2'd1;"), "S_RUN is 1:\n{}", v);
+    assert!(v.contains("v_st <= 2'd1;"), "S_RUN is 1:\n{}", v);
 }
 
 #[test]
@@ -1560,7 +1560,7 @@ fn a_constant_parameter_can_be_a_reset_value() {
         "  let (x, got) = @try_rcv(src)\n",
         "  let _s = @try_send(o, c)\n",
     ));
-    assert!(v.contains("c <= 8'd9;"), "{}", v);
+    assert!(v.contains("v_c <= 8'd9;"), "{}", v);
     // Named in the header comment so the file is readable, and folded away
     // everywhere else: it is not a port.
     assert!(v.contains("//   seed : u8 = 8'd9"), "{}", v);
@@ -1687,16 +1687,16 @@ fn an_output_valid_is_a_register_output() {
         ),
         PIPE
     ));
-    assert!(v.contains("reg [1:0] dst_wsalt_q;"), "{}", v);
+    assert!(v.contains("reg [1:0] v_dst_wsalt_q;"), "{}", v);
     // EVERYTHING PUBLISHED IS A REGISTER, in both directions. Under
     // valid/ready only `valid` had to be, and `ready` could still carry a
     // combinational path out of the consumer. Here neither side's wires pass
     // through the other's logic at all.
-    assert!(v.contains("assign dst_wsalt = dst_wsalt_q;"), "{}", v);
-    assert!(v.contains("assign dst_data = {dst_e1, dst_e0};"), "{}", v);
-    assert!(v.contains("assign src_rsalt = src_rsalt_q;"), "{}", v);
+    assert!(v.contains("assign dst_wsalt = v_dst_wsalt_q;"), "{}", v);
+    assert!(v.contains("assign dst_data = {v_dst_e1, v_dst_e0};"), "{}", v);
+    assert!(v.contains("assign src_rsalt = v_src_rsalt_q;"), "{}", v);
     // Room is two registers compared: ours, and the consumer's.
-    assert!(v.contains("wire dst_full = dst_wsalt_q == (~dst_rsalt);"), "{}", v);
+    assert!(v.contains("wire v_dst_full = v_dst_wsalt_q == (~dst_rsalt);"), "{}", v);
 }
 
 #[test]
@@ -1713,17 +1713,17 @@ fn a_buffer_is_two_deep() {
         ),
         PIPE
     ));
-    assert!(v.contains("reg [19:0] dst_e0;"), "entry 0:
+    assert!(v.contains("reg [19:0] v_dst_e0;"), "entry 0:
 {}", v);
-    assert!(v.contains("reg [19:0] dst_e1;"), "entry 1:
+    assert!(v.contains("reg [19:0] v_dst_e1;"), "entry 1:
 {}", v);
     // Two entries and ONE salt. The occupancy that used to take two bits --
     // head busy and skid busy -- is the gray distance between the salts, and
     // the consumer owns half of it.
-    assert!(v.contains("reg [1:0] dst_wsalt_q;"), "{}", v);
+    assert!(v.contains("reg [1:0] v_dst_wsalt_q;"), "{}", v);
     // The skid drains into the head, never straight out.
-    assert!(v.contains("dst_e0 <= "), "{}", v);
-    assert!(v.contains("dst_e1 <= "), "{}", v);
+    assert!(v.contains("v_dst_e0 <= "), "{}", v);
+    assert!(v.contains("v_dst_e1 <= "), "{}", v);
 }
 
 #[test]
@@ -1736,9 +1736,9 @@ fn every_output_pipe_is_two_deep() {
         "  let (x, got) = @try_rcv(src)\n",
         "  let _s = @try_send(o, x)\n",
     ));
-    assert!(v.contains("reg [31:0] o_e0;"), "{}", v);
-    assert!(v.contains("reg [31:0] o_e1;"), "{}", v);
-    assert!(v.contains("reg [1:0] o_wsalt_q;"), "{}", v);
+    assert!(v.contains("reg [31:0] v_o_e0;"), "{}", v);
+    assert!(v.contains("reg [31:0] v_o_e1;"), "{}", v);
+    assert!(v.contains("reg [1:0] v_o_wsalt_q;"), "{}", v);
 }
 
 #[test]
@@ -1757,10 +1757,10 @@ fn a_slot_holds_until_it_drains() {
     // neither one moves it again. There is no pop, no skid-to-head shuffle and
     // no second copy of the payload -- a producer that only ever pushes cannot
     // get those cases wrong.
-    assert!(v.contains("dst_e0 <= "), "{}", v);
-    assert!(v.contains("dst_e1 <= "), "{}", v);
-    assert!(v.contains("dst_wsalt_q <= "), "{}", v);
-    assert!(!v.contains("dst_pop"), "nothing pops:
+    assert!(v.contains("v_dst_e0 <= "), "{}", v);
+    assert!(v.contains("v_dst_e1 <= "), "{}", v);
+    assert!(v.contains("v_dst_wsalt_q <= "), "{}", v);
+    assert!(!v.contains("v_dst_pop"), "nothing pops:
 {}", v);
 }
 
@@ -1788,7 +1788,7 @@ fn an_output_pipe_that_is_never_sent_to_stays_idle() {
         "{}process p (src: buffer in item_t, dst: buffer out item_t)\n  let (it, got) = @try_rcv(src)\n",
         PIPE
     ));
-    assert!(text.contains("assign dst_wsalt = dst_wsalt_q;"), "{}", text);
+    assert!(text.contains("assign dst_wsalt = v_dst_wsalt_q;"), "{}", text);
 }
 
 #[test]
@@ -1837,10 +1837,10 @@ const ADDER: &str = concat!(
 #[test]
 fn blocking_ops_become_one_state_each() {
     let v = compile(ADDER);
-    assert!(v.contains("reg [1:0] state;"), "three states need two bits:\n{}", v);
-    assert!(v.contains("in_s0"), "{}", v);
-    assert!(v.contains("in_s1"), "{}", v);
-    assert!(v.contains("in_s2"), "{}", v);
+    assert!(v.contains("reg [1:0] v_state;"), "three states need two bits:\n{}", v);
+    assert!(v.contains("v_in_s0"), "{}", v);
+    assert!(v.contains("v_in_s1"), "{}", v);
+    assert!(v.contains("v_in_s2"), "{}", v);
 }
 
 /// Rule 3 again, now for the FSM form: in a send state `valid` is `state == i`
@@ -1848,20 +1848,20 @@ fn blocking_ops_become_one_state_each() {
 #[test]
 fn a_send_states_valid_is_a_function_of_state() {
     let v = compile(ADDER);
-    assert!(v.contains("wire fire_s2 = in_s2 & (!dst_full);"), "{}", v);
-    assert!(v.contains("wire src_take = fire_s0 | fire_s1;"), "{}", v);
+    assert!(v.contains("wire v_fire_s2 = v_in_s2 & (!v_dst_full);"), "{}", v);
+    assert!(v.contains("wire v_src_take = v_fire_s0 | v_fire_s1;"), "{}", v);
 }
 
 #[test]
 fn a_value_crossing_a_state_becomes_a_register() {
     // `a` is received in state 0 and read in state 2, so it cannot be a wire.
     let v = compile(ADDER);
-    assert!(v.contains("reg [31:0] a_r;"), "{}", v);
-    assert!(v.contains("a_r <= (fire_s0 ? src_item : a_r);"), "{}", v);
+    assert!(v.contains("reg [31:0] v_a_r;"), "{}", v);
+    assert!(v.contains("v_a_r <= (v_fire_s0 ? v_src_item : v_a_r);"), "{}", v);
     // The result is PUSHED into an entry now. A state machine had no output
     // register at all before; it cannot stay combinational, because the
     // consumer reads an entry on a cycle this side may already have left.
-    assert!(v.contains("dst_e0 <= "), "{}", v);
+    assert!(v.contains("v_dst_e0 <= "), "{}", v);
 }
 
 #[test]
@@ -1874,9 +1874,9 @@ fn a_barrier_inside_a_conditional_gets_its_own_state() {
         "    @send(dst, 32'd0)\n",
     ));
     // Three states: the branch, the guarded receive, and the send.
-    assert!(v.contains("in_s0"), "{}", v);
-    assert!(v.contains("in_s2"), "{}", v);
-    assert!(v.contains("wire fire_s1 ="), "{}", v);
+    assert!(v.contains("v_in_s0"), "{}", v);
+    assert!(v.contains("v_in_s2"), "{}", v);
+    assert!(v.contains("wire v_fire_s1 ="), "{}", v);
 }
 
 #[test]
@@ -1891,8 +1891,8 @@ fn a_loop_with_no_blocking_operation_repeats_every_cycle() {
     ));
     assert!(v.contains("always @(posedge clk)"), "{}", v);
     // No `state`, and no `done`: it never stops.
-    assert!(!v.contains("reg [1:0] state;"), "{}", v);
-    assert!(!v.contains("reg done;"), "{}", v);
+    assert!(!v.contains("reg [1:0] v_state;"), "{}", v);
+    assert!(!v.contains("reg v_done;"), "{}", v);
 }
 
 #[test]
@@ -1906,11 +1906,11 @@ fn a_linear_body_runs_once_and_stops() {
         "  seen = x\n",
         "  @try_send(dst, seen)\n",
     ));
-    assert!(v.contains("reg done;"), "{}", v);
-    assert!(v.contains("done <= 1'b1;"), "{}", v);
+    assert!(v.contains("reg v_done;"), "{}", v);
+    assert!(v.contains("v_done <= 1'b1;"), "{}", v);
     // Refuses everything once it has stopped, and holds its state.
-    assert!(v.contains("!done"), "{}", v);
-    assert!(v.contains("seen <= (done ? seen :"), "{}", v);
+    assert!(v.contains("!v_done"), "{}", v);
+    assert!(v.contains("v_seen <= (v_done ? v_seen :"), "{}", v);
 }
 
 #[test]
@@ -1923,10 +1923,10 @@ fn a_linear_body_with_barriers_ends_in_a_terminal_state() {
     // Two segments, so states 0 and 1 -- plus a third the machine parks in.
     // Nothing drives a `valid` or a `ready` there, so it is terminal by
     // construction rather than by a rule written out somewhere.
-    assert!(v.contains("reg [1:0] state;"), "{}", v);
+    assert!(v.contains("reg [1:0] v_state;"), "{}", v);
     assert!(v.contains("2'd2"), "{}", v);
-    assert!(v.contains("wire fire_s0 = in_s0 & (!src_empty);"), "{}", v);
-    assert!(v.contains("wire fire_s1 = in_s1 & (!dst_full);"), "{}", v);
+    assert!(v.contains("wire v_fire_s0 = v_in_s0 & (!v_src_empty);"), "{}", v);
+    assert!(v.contains("wire v_fire_s1 = v_in_s1 & (!v_dst_full);"), "{}", v);
 }
 
 #[test]
@@ -1955,8 +1955,8 @@ fn break_leaves_a_blocking_loop_for_its_terminal_state() {
     ));
     // Two states of the program plus the terminal one it breaks to. Nothing
     // drives a handshake there, so the machine parks.
-    assert!(v.contains("branch_s0 ? 2'd2 : 2'd1"), "{}", v);
-    assert!(!v.contains("in_s2"), "{}", v);
+    assert!(v.contains("v_branch_s0 ? 2'd2 : 2'd1"), "{}", v);
+    assert!(!v.contains("v_in_s2"), "{}", v);
 }
 
 #[test]
@@ -1973,7 +1973,7 @@ fn statements_after_the_last_barrier_run_when_it_fires() {
         "    n = n + 32'd1\n",
     ));
     // Two states, and the counter advances only when the send completes.
-    assert!(v.contains("n <= (fire_s1 ? (n + 32'd1) : n);"), "{}", v);
+    assert!(v.contains("v_n <= (v_fire_s1 ? (v_n + 32'd1) : v_n);"), "{}", v);
 }
 
 #[test]
@@ -2006,12 +2006,12 @@ fn a_stage_cut_becomes_a_register_bank_and_a_validity_bit() {
     let v = compile(PIPE3);
     // The chain is one shorter than the pipeline: the last stage's occupancy
     // IS the output's `wsalt`, told once rather than twice.
-    assert!(v.contains("reg v0;"), "{}", v);
-    assert!(v.contains("reg v1;"), "{}", v);
-    assert!(!v.contains("reg v2;"), "the last stage's bit is the salt:
+    assert!(v.contains("reg v_v0;"), "{}", v);
+    assert!(v.contains("reg v_v1;"), "{}", v);
+    assert!(!v.contains("reg v_v2;"), "the last stage's bit is the salt:
 {}", v);
-    assert!(v.contains("reg [15:0] doubled_s1;"), "{}", v);
-    assert!(v.contains("reg [31:0] wide_s2;"), "{}", v);
+    assert!(v.contains("reg [15:0] v_doubled_s1;"), "{}", v);
+    assert!(v.contains("reg [31:0] v_wide_s2;"), "{}", v);
 }
 
 #[test]
@@ -2019,11 +2019,11 @@ fn the_pipeline_shifts_when_its_sink_has_a_slot() {
     let v = compile(PIPE3);
     // The slot is two entries deep, so the room it reports is the skid being
     // empty rather than the sink taking something this cycle.
-    assert!(v.contains("wire shift2 = !dst_full;"), "{}", v);
-    assert!(v.contains("wire take = src_present & shift0;"), "{}", v);
+    assert!(v.contains("wire v_shift2 = !v_dst_full;"), "{}", v);
+    assert!(v.contains("wire v_take = v_src_present & v_shift0;"), "{}", v);
     // Rule 3: what the output offers is its `wsalt`, a register.
-    assert!(v.contains("assign dst_wsalt = dst_wsalt_q;"), "{}", v);
-    assert!(v.contains("v1 <= (shift1 ? v0 : v1);"), "{}", v);
+    assert!(v.contains("assign dst_wsalt = v_dst_wsalt_q;"), "{}", v);
+    assert!(v.contains("v_v1 <= (v_shift1 ? v_v0 : v_v1);"), "{}", v);
 }
 
 #[test]
@@ -2032,12 +2032,12 @@ fn each_stage_shifts_when_the_cut_below_it_is_free() {
     // when the stage below it is empty or moving too, so a stall closes up the
     // bubbles behind it instead of freezing them.
     let v = compile(PIPE3);
-    assert!(v.contains("wire shift1 = (!v1) | shift2;"), "{}", v);
-    assert!(v.contains("wire shift0 = (!v0) | shift1;"), "{}", v);
+    assert!(v.contains("wire v_shift1 = (!v_v1) | v_shift2;"), "{}", v);
+    assert!(v.contains("wire v_shift0 = (!v_v0) | v_shift1;"), "{}", v);
     // A cut is loaded by the stage above it, not by a global enable.
-    assert!(v.contains("doubled_s1 <= (shift0 ? doubled : doubled_s1);"), "{}", v);
-    assert!(v.contains("wide_s2 <= (shift1 ? wide : wide_s2);"), "{}", v);
-    assert!(v.contains("wire push = shift2 & v1;"), "{}", v);
+    assert!(v.contains("v_doubled_s1 <= (v_shift0 ? v_doubled : v_doubled_s1);"), "{}", v);
+    assert!(v.contains("v_wide_s2 <= (v_shift1 ? v_wide : v_wide_s2);"), "{}", v);
+    assert!(v.contains("wire v_push = v_shift2 & v_v1;"), "{}", v);
 }
 
 #[test]
@@ -2047,9 +2047,9 @@ fn a_one_stage_sequence_keeps_its_unnumbered_names() {
         "  let a = @rcv(src)\n",
         "  @send(dst, a)\n",
     ));
-    assert!(v.contains("wire shift = !dst_full;"), "{}", v);
-    assert!(v.contains("wire push = shift & src_present;"), "{}", v);
-    assert!(v.contains("wire take = src_present & shift;"), "{}", v);
+    assert!(v.contains("wire v_shift = !v_dst_full;"), "{}", v);
+    assert!(v.contains("wire v_push = v_shift & v_src_present;"), "{}", v);
+    assert!(v.contains("wire v_take = v_src_present & v_shift;"), "{}", v);
 }
 
 #[test]
@@ -2087,8 +2087,8 @@ fn the_item_leaving_is_registered_alongside_its_validity_bit() {
     // Without this the pipeline would offer the CURRENT input while
     // advertising the validity of one three cycles older.
     let v = compile(PIPE3);
-    assert!(v.contains("reg [31:0] dst_e0;"), "{}", v);
-    assert!(v.contains("assign dst_data = {dst_e1, dst_e0};"), "{}", v);
+    assert!(v.contains("reg [31:0] v_dst_e0;"), "{}", v);
+    assert!(v.contains("assign dst_data = {v_dst_e1, v_dst_e0};"), "{}", v);
 }
 
 #[test]
@@ -2131,10 +2131,10 @@ fn the_head_waits_for_every_blocking_input() {
     // A rendezvous, not an arbiter: one item from each on the same cycle, or
     // nothing moves and nothing is taken from either.
     let v = compile(JOIN);
-    assert!(v.contains("wire offered = a_present & b_present;"), "{}", v);
-    assert!(v.contains("wire take = offered & shift0;"), "{}", v);
+    assert!(v.contains("wire v_offered = v_a_present & v_b_present;"), "{}", v);
+    assert!(v.contains("wire v_take = v_offered & v_shift0;"), "{}", v);
     for pipe in ["a", "b"] {
-        let step = format!("{p}_rsalt_q <= (take ? ({p}_rsalt_q ^ ", p = pipe);
+        let step = format!("v_{p}_rsalt_q <= (v_take ? (v_{p}_rsalt_q ^ ", p = pipe);
         assert!(v.contains(&step), "{} advances on the shared take:\n{}", pipe, v);
     }
 }
@@ -2145,16 +2145,16 @@ fn the_tail_waits_for_every_sink_to_have_room() {
     // slowest, rather than the sinks' readys being ANDed into each other's
     // timing paths -- ir_comb.rs:234's argument, which holds here too.
     let v = compile(JOIN);
-    assert!(v.contains("wire shift1 = x_room & y_room;"), "{}", v);
-    assert!(v.contains("wire x_room = !x_full;"), "{}", v);
-    assert!(v.contains("wire y_room = !y_full;"), "{}", v);
+    assert!(v.contains("wire v_shift1 = v_x_room & v_y_room;"), "{}", v);
+    assert!(v.contains("wire v_x_room = !v_x_full;"), "{}", v);
+    assert!(v.contains("wire v_y_room = !v_y_full;"), "{}", v);
     // One push for both, and a full slot each.
-    assert!(v.contains("wire push = shift1 & v0;"), "{}", v);
+    assert!(v.contains("wire v_push = v_shift1 & v_v0;"), "{}", v);
     for pipe in ["x", "y"] {
-        assert!(v.contains(&format!("reg [15:0] {}_e0;", pipe)), "{}", v);
-        assert!(v.contains(&format!("reg [15:0] {}_e1;", pipe)), "{}", v);
+        assert!(v.contains(&format!("reg [15:0] v_{}_e0;", pipe)), "{}", v);
+        assert!(v.contains(&format!("reg [15:0] v_{}_e1;", pipe)), "{}", v);
         assert!(
-            v.contains(&format!("assign {p}_data = {{{p}_e1, {p}_e0}};", p = pipe)),
+            v.contains(&format!("assign {p}_data = {{v_{p}_e1, v_{p}_e0}};", p = pipe)),
             "{}",
             v
         );
@@ -2205,10 +2205,10 @@ fn an_optional_input_never_holds_the_pipeline_up() {
         "  |||\n",
         "  @send(o, t)\n",
     ));
-    assert!(v.contains("wire take = a_present & shift0;"), "{}", v);
-    assert!(v.contains("wire b_take = take & b_present;"), "{}", v);
-    assert!(v.contains("b_rsalt_q <= (b_take ? "), "{}", v);
-    assert!(v.contains("a_rsalt_q <= (take ? "), "{}", v);
+    assert!(v.contains("wire v_take = v_a_present & v_shift0;"), "{}", v);
+    assert!(v.contains("wire v_b_take = v_take & v_b_present;"), "{}", v);
+    assert!(v.contains("v_b_rsalt_q <= (v_b_take ? "), "{}", v);
+    assert!(v.contains("v_a_rsalt_q <= (v_take ? "), "{}", v);
 }
 
 #[test]
@@ -2228,9 +2228,9 @@ fn an_all_optional_head_fires_on_whichever_arrived() {
         "  |||\n",
         "  @send(o, t)\n",
     ));
-    assert!(v.contains("wire offered = a_present | b_present;"), "{}", v);
-    assert!(v.contains("v0 <= (shift0 ? offered : v0);"), "{}", v);
-    assert!(v.contains("wire push = shift1 & v0;"), "{}", v);
+    assert!(v.contains("wire v_offered = v_a_present | v_b_present;"), "{}", v);
+    assert!(v.contains("v_v0 <= (v_shift0 ? v_offered : v_v0);"), "{}", v);
+    assert!(v.contains("wire v_push = v_shift1 & v_v0;"), "{}", v);
 }
 
 #[test]
@@ -2309,17 +2309,17 @@ const EARLY_AND_LATE: &str = concat!(
 fn a_send_leaves_from_the_stage_it_is_written_in() {
     let v = compile(EARLY_AND_LATE);
     // One push per sending stage, each on that stage's liveness and shift.
-    assert!(v.contains("wire push0 = shift0 & src_present;"), "{}", v);
-    assert!(v.contains("wire push2 = shift2 & v1;"), "{}", v);
-    assert!(v.contains("((push0 & (!x_widx)) ? src_item : x_e0)"), "{}", v);
-    assert!(v.contains("((push2 & (!y_widx)) ? "), "{}", v);
+    assert!(v.contains("wire v_push0 = v_shift0 & v_src_present;"), "{}", v);
+    assert!(v.contains("wire v_push2 = v_shift2 & v_v1;"), "{}", v);
+    assert!(v.contains("((v_push0 & (!v_x_widx)) ? v_src_item : v_x_e0)"), "{}", v);
+    assert!(v.contains("((v_push2 & (!v_y_widx)) ? "), "{}", v);
     // Stage 0 waits for its own sink AND for the cut below it; stage 1 sends
     // nothing, so only the cut.
-    assert!(v.contains("wire shift2 = !y_full;"), "{}", v);
-    assert!(v.contains("wire shift1 = (!v1) | shift2;"), "{}", v);
-    assert!(v.contains("wire open0 = (!v0) | shift1;"), "{}", v);
-    assert!(v.contains("wire shift0 = x_room & open0;"), "{}", v);
-    assert!(v.contains("wire take = src_present & shift0;"), "{}", v);
+    assert!(v.contains("wire v_shift2 = !v_y_full;"), "{}", v);
+    assert!(v.contains("wire v_shift1 = (!v_v1) | v_shift2;"), "{}", v);
+    assert!(v.contains("wire v_open0 = (!v_v0) | v_shift1;"), "{}", v);
+    assert!(v.contains("wire v_shift0 = v_x_room & v_open0;"), "{}", v);
+    assert!(v.contains("wire v_take = v_src_present & v_shift0;"), "{}", v);
 }
 
 #[test]
@@ -2327,9 +2327,9 @@ fn a_cut_below_a_held_stage_takes_a_bubble() {
     // Stage 0's sink is full while stage 1 moves on: the cut opens, and what
     // it must take is nothing -- keeping `v0` would send stage 1's item twice.
     let v = compile(EARLY_AND_LATE);
-    assert!(v.contains("v0 <= (open0 ? (src_present & x_room) : v0);"), "{}", v);
+    assert!(v.contains("v_v0 <= (v_open0 ? (v_src_present & v_x_room) : v_v0);"), "{}", v);
     // The data beside it loads only when the stage really moves.
-    assert!(v.contains("a_s1 <= (shift0 ? src_item : a_s1);"), "{}", v);
+    assert!(v.contains("v_a_s1 <= (v_shift0 ? v_src_item : v_a_s1);"), "{}", v);
 }
 
 #[test]
@@ -2363,10 +2363,10 @@ fn stages_below_the_last_send_move_on_every_cycle() {
         "  |||\n",
         "  @assert(a != 8'd0, \"zero\")\n",
     ));
-    assert!(v.contains("wire shift0 = !o_full;"), "{}", v);
-    assert!(!v.contains("shift1"), "{}", v);
-    assert!(v.contains("v1 <= v0;"), "{}", v);
-    assert!(v.contains("a_s2 <= a_s1;"), "{}", v);
+    assert!(v.contains("wire v_shift0 = !v_o_full;"), "{}", v);
+    assert!(!v.contains("v_shift1"), "{}", v);
+    assert!(v.contains("v_v1 <= v_v0;"), "{}", v);
+    assert!(v.contains("v_a_s2 <= v_a_s1;"), "{}", v);
 }
 
 #[test]
@@ -2416,8 +2416,8 @@ fn a_try_rcv_below_the_head_samples_for_its_stage() {
         "  @send(o, p)
 ",
     ));
-    assert!(v.contains("wire take = a_present & shift0;"), "{}", v);
-    assert!(v.contains("wire b_take = (v0 & shift1) & b_present;"), "{}", v);
+    assert!(v.contains("wire v_take = v_a_present & v_shift0;"), "{}", v);
+    assert!(v.contains("wire v_b_take = (v_v0 & v_shift1) & v_b_present;"), "{}", v);
 }
 
 
@@ -2447,11 +2447,11 @@ const REGFILE: &str = concat!(
 #[test]
 fn a_memory_becomes_an_unpacked_array_with_one_write_port() {
     let v = compile(REGFILE);
-    assert!(v.contains("reg [31:0] vals [0:31];"), "{}", v);
+    assert!(v.contains("reg [31:0] v_vals [0:31];"), "{}", v);
     // ONE write, not one per source assignment. Two write ports infer no RAM
     // at all on this device -- the K2G value array collapsed to ~3700 LUTs
     // when a second was added.
-    assert_eq!(v.matches("vals[").count() - v.matches("vals[vals_ix]").count(), 2, "{}", v);
+    assert_eq!(v.matches("v_vals[").count() - v.matches("v_vals[v_vals_ix]").count(), 2, "{}", v);
     assert!(v.contains("wire [31:0] "), "{}", v);
 }
 
@@ -2461,29 +2461,29 @@ fn a_memory_read_is_asynchronous() {
     // The read is a continuous assignment, not something clocked: that is the
     // shape SSRAM is inferred from, and it is what lets one cycle do
     // read -> forward -> add.
-    assert!(v.contains("= vals[cmd_item[36:32]];"), "{}", v);
+    assert!(v.contains("= v_vals[v_cmd_item[36:32]];"), "{}", v);
 }
 
 #[test]
 fn a_conditional_write_becomes_a_write_enable() {
     let v = compile(REGFILE);
-    assert!(v.contains("end else if (cmd_item[37]) begin"), "{}", v);
-    assert!(v.contains("vals[cmd_item[36:32]] <= cmd_item[31:0];"), "{}", v);
+    assert!(v.contains("end else if (v_cmd_item[37]) begin"), "{}", v);
+    assert!(v.contains("v_vals[v_cmd_item[36:32]] <= v_cmd_item[31:0];"), "{}", v);
     // The address and the data must NOT carry the enable's mux as well: the
     // write does not happen when the enable is low, so muxing them is pure
     // area. The SSA join produces those muxes and they are dropped again.
-    assert!(!v.contains("? cmd_item[36:32] :"), "{}", v);
+    assert!(!v.contains("? v_cmd_item[36:32] :"), "{}", v);
 }
 
 #[test]
 fn an_initialised_memory_gets_a_reset_loop() {
     let v = compile(REGFILE);
     assert!(
-        v.contains("for (vals_ix = 0; vals_ix < 32; vals_ix = vals_ix + 1) vals[vals_ix] <= 32'd0;"),
+        v.contains("for (v_vals_ix = 0; v_vals_ix < 32; v_vals_ix = v_vals_ix + 1) v_vals[v_vals_ix] <= 32'd0;"),
         "{}",
         v
     );
-    assert!(v.contains("integer vals_ix;"), "{}", v);
+    assert!(v.contains("integer v_vals_ix;"), "{}", v);
 }
 
 #[test]
@@ -2503,9 +2503,9 @@ fn a_memory_with_no_initialiser_has_no_reset_loop() {
             "      vals[c.addr] = c.data\n",
         )
     ));
-    assert!(!v.contains("integer vals_ix;"), "{}", v);
+    assert!(!v.contains("integer v_vals_ix;"), "{}", v);
     assert!(!v.contains("for ("), "{}", v);
-    assert!(v.contains("if (cmd_item[37]) begin"), "{}", v);
+    assert!(v.contains("if (v_cmd_item[37]) begin"), "{}", v);
 }
 
 #[test]
@@ -2516,7 +2516,7 @@ fn the_element_type_can_be_an_enum() {
         "  let (a, got) = @try_rcv(addr)\n",
         "  let _s = @try_send(rd, tags[a])\n",
     )));
-    assert!(v.contains("reg [1:0] tags [0:31];"), "{}", v);
+    assert!(v.contains("reg [1:0] v_tags [0:31];"), "{}", v);
     assert!(v.contains("<= 2'd1;"), "{}", v);
 }
 
@@ -2593,9 +2593,9 @@ fn a_memory_in_a_blocking_process_writes_only_in_the_state_that_writes_it() {
         "    vals[5'd0] = a\n",
         "    @send(dst, vals[5'd1])\n",
     ));
-    assert!(v.contains("reg [31:0] vals [0:31];"), "{}", v);
-    assert!(v.contains("end else if (fire_s0) begin"), "{}", v);
-    assert!(v.contains("vals[5'd0] <= a_r;") || v.contains("vals[5'd0] <= src_item;"), "{}", v);
+    assert!(v.contains("reg [31:0] v_vals [0:31];"), "{}", v);
+    assert!(v.contains("end else if (v_fire_s0) begin"), "{}", v);
+    assert!(v.contains("v_vals[5'd0] <= v_a_r;") || v.contains("v_vals[5'd0] <= v_src_item;"), "{}", v);
 }
 
 #[test]
@@ -2871,8 +2871,8 @@ fn a_register_is_still_mutable() {
         "    c = c + x\n",
         "    @try_send(o, c)\n",
     ));
-    assert!(v.contains("reg [7:0] c;"), "{}", v);
-    assert!(v.contains("c <= "), "{}", v);
+    assert!(v.contains("reg [7:0] v_c;"), "{}", v);
+    assert!(v.contains("v_c <= "), "{}", v);
 }
 
 #[test]
@@ -2885,7 +2885,7 @@ fn a_let_keeps_its_name_where_a_mux_join_would_not() {
         "  let picked: u32 = if c then 32'd1 else 32'd2\n",
         "  y = picked\n",
     ));
-    assert!(v.contains("wire [31:0] picked ="), "{}", v);
+    assert!(v.contains("wire [31:0] v_picked ="), "{}", v);
 }
 
 
@@ -2905,9 +2905,9 @@ fn a_tuple_binding_takes_one_name_per_output() {
         "  s = quot + rem\n",
     )));
     // The CALLER's names reach the Verilog, not the callee's parameter names.
-    assert!(v.contains("wire [7:0] quot = x / y;"), "{}", v);
-    assert!(v.contains("wire [7:0] rem = x % y;"), "{}", v);
-    assert!(v.contains("assign s = (quot + rem);"), "{}", v);
+    assert!(v.contains("wire [7:0] v_quot = x / y;"), "{}", v);
+    assert!(v.contains("wire [7:0] v_rem = x % y;"), "{}", v);
+    assert!(v.contains("assign s = (v_quot + v_rem);"), "{}", v);
 }
 
 #[test]
@@ -2918,7 +2918,7 @@ fn declaration_order_decides_which_name_gets_which() {
         "  s = first\n",
     )));
     // `q` is declared first, so `first` is the quotient.
-    assert!(v.contains("assign s = x / y;") || v.contains("wire [7:0] first = x / y;"), "{}", v);
+    assert!(v.contains("assign s = x / y;") || v.contains("wire [7:0] v_first = x / y;"), "{}", v);
 }
 
 #[test]
@@ -3012,7 +3012,7 @@ fn multi_output_helpers_can_be_called_and_inlined() {
     // Both helpers were inlined into one module: the ALU's carry-extended
     // adder and the shifter's arithmetic right shift are both present, and
     // there is no hierarchy -- one `module both`, no instantiations.
-    assert!(v.contains("a33 + b33"), "{}", v);
+    assert!(v.contains("v_a33 + v_b33"), "{}", v);
     assert!(v.contains(">>>"), "{}", v);
     assert!(!v.contains("alu_unit u_"), "{}", v);
     assert!(!v.contains("shift_unit u_"), "{}", v);

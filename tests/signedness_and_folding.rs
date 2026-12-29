@@ -66,7 +66,7 @@ fn signed_division_by_a_constant_is_a_signed_division() {
         v
     );
     assert!(
-        v.contains("wire signed [7:0] n") && v.contains("8'd2"),
+        v.contains("wire signed [7:0] w_") && v.contains("8'd2"),
         "the divisor should be a signed wire:\n{}",
         v
     );

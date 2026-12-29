@@ -91,8 +91,8 @@ fn a_match_reads_the_tag_and_only_the_tag() {
             "  o = k\n",
         )
     ));
-    assert!(v.contains("wire [1:0] req_e_tag = r[17:16];"), "{}", v);
-    assert!(v.contains("case (req_e_tag)"), "{}", v);
+    assert!(v.contains("wire [1:0] v_req_e_tag = r[17:16];"), "{}", v);
+    assert!(v.contains("case (v_req_e_tag)"), "{}", v);
 }
 
 #[test]
@@ -138,8 +138,8 @@ fn a_struct_payload_keeps_its_fields() {
     ));
     // The payload gets a wire of its own at its own type, so the field select
     // reads off that rather than off the raw enum.
-    assert!(v.contains("wire [15:0] a = r[15:0];"), "{}", v);
-    assert!(v.contains("a[15:8]"), "{}", v);
+    assert!(v.contains("wire [15:0] v_a = r[15:0];"), "{}", v);
+    assert!(v.contains("v_a[15:8]"), "{}", v);
 }
 
 #[test]

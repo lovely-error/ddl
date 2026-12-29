@@ -90,7 +90,7 @@ fn an_inout_mixes_with_a_bound_output() {
     // The incremented value reaches both `o` (through the `inout`) and the
     // carry test (through the `out`), from one shared expression.
     assert!(v.contains("= a + 8'd1;"), "{}", v);
-    assert!(v.contains("assign c = got;"), "{}", v);
+    assert!(v.contains("assign c = v_got;"), "{}", v);
 }
 
 #[test]

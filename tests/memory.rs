@@ -60,7 +60,7 @@ const SCRATCH: &str = concat!(
 #[test]
 fn a_lutram_lives_in_a_blocking_process() {
     let v = compile(SCRATCH);
-    assert!(v.contains("reg [31:0] cells [0:15];"), "{}", v);
+    assert!(v.contains("reg [31:0] v_cells [0:15];"), "{}", v);
     assert!(v.contains("distributed RAM"), "{}", v);
 }
 
@@ -69,8 +69,8 @@ fn a_write_happens_only_when_its_state_fires() {
     // Ungated, the scratchpad would be rewritten every cycle the machine sat
     // in the write state waiting for data that had not arrived.
     let v = compile(SCRATCH);
-    assert!(v.contains("end else if (fire_s1) begin"), "{}", v);
-    assert!(v.contains("cells[addr_r] <= din_item;"), "{}", v);
+    assert!(v.contains("end else if (v_fire_s1) begin"), "{}", v);
+    assert!(v.contains("v_cells[v_addr_r] <= v_din_item;"), "{}", v);
 }
 
 #[test]
@@ -78,15 +78,15 @@ fn the_address_survives_the_state_it_was_computed_in() {
     // `addr` is decoded in the command state and used a state later, so it
     // cannot be a wire.
     let v = compile(SCRATCH);
-    assert!(v.contains("reg [3:0] addr_r;"), "{}", v);
-    assert!(v.contains("addr_r <= (fire_s0 ? addr : addr_r);"), "{}", v);
+    assert!(v.contains("reg [3:0] v_addr_r;"), "{}", v);
+    assert!(v.contains("v_addr_r <= (v_fire_s0 ? v_addr : v_addr_r);"), "{}", v);
 }
 
 #[test]
 fn a_lutram_read_stays_asynchronous() {
     // Distributed RAM reads combinationally, which is the reason to choose it.
     let v = compile(SCRATCH);
-    assert!(v.contains("= cells[addr_r];"), "{}", v);
+    assert!(v.contains("= v_cells[v_addr_r];"), "{}", v);
 }
 
 // ---- block RAM -----------------------------------------------------------
@@ -105,9 +105,9 @@ fn a_bram_read_costs_a_state_and_the_state_is_visible() {
     let v = compile(LOOKUP);
     // Three states: receive the address, fetch, send. The fetch state has no
     // handshake to wait for, so it advances the cycle it is entered.
-    assert!(v.contains("wire in_s1 = state == 2'd1;"), "{}", v);
-    assert!(v.contains("in_s1 ? 2'd2"), "{}", v);
-    assert!(!v.contains("fire_s1"), "{}", v);
+    assert!(v.contains("wire v_in_s1 = v_state == 2'd1;"), "{}", v);
+    assert!(v.contains("v_in_s1 ? 2'd2"), "{}", v);
+    assert!(!v.contains("v_fire_s1"), "{}", v);
 }
 
 #[test]
@@ -117,21 +117,21 @@ fn the_read_happens_inside_the_memorys_own_clocked_block() {
     // flop in some other always block is a combinational array read plus a
     // register, and infers what `lutram` already gives you plus the flop.
     let v = compile(LOOKUP);
-    assert!(v.contains("reg [31:0] table__q;"), "{}", v);
-    assert!(v.contains("if (in_s1) table__q <= table_[a_r];"), "{}", v);
+    assert!(v.contains("reg [31:0] v_table_q;"), "{}", v);
+    assert!(v.contains("if (v_in_s1) v_table_q <= v_table[v_a_r];"), "{}", v);
     // The array is never read outside that block. Checked against the ARRAY
     // rather than against "no wire of that width": the read register now feeds
-    // an entry, so a wire carrying `table__q` is expected and says nothing
+    // an entry, so a wire carrying `v_table_q` is expected and says nothing
     // about where the array was touched.
     for line in v.lines().filter(|l| l.trim_start().starts_with("wire ")) {
-        assert!(!line.contains("table_["), "the array is read combinationally:
+        assert!(!line.contains("v_table["), "the array is read combinationally:
 {}", line);
     }
     // The read register feeds an ENTRY, which is then published as the pair.
     // A `bram` read still costs the state it always did; what changed is where
     // its answer lands.
-    assert!(v.contains("reg [31:0] table__q;"), "{}", v);
-    assert!(v.contains("assign resp_data = {resp_e1, resp_e0};"), "{}", v);
+    assert!(v.contains("reg [31:0] v_table_q;"), "{}", v);
+    assert!(v.contains("assign resp_data = {v_resp_e1, v_resp_e0};"), "{}", v);
 }
 
 #[test]
@@ -139,11 +139,11 @@ fn the_read_register_belongs_to_the_memory_not_to_the_state() {
     // One output register per port, however many states read it, because that
     // is what the hardware has.
     let v = compile(LOOKUP);
-    assert_eq!(v.matches("table__q <=").count(), 1, "{}", v);
+    assert_eq!(v.matches("v_table_q <=").count(), 1, "{}", v);
     // And it is declared with the array, not with the state machine's
     // registers.
-    let decl = v.find("reg [31:0] table_ [0:255];").expect("the array");
-    let q = v.find("reg [31:0] table__q;").expect("the read register");
+    let decl = v.find("reg [31:0] v_table [0:255];").expect("the array");
+    let q = v.find("reg [31:0] v_table_q;").expect("the read register");
     assert!(q > decl, "the read register should follow the array it belongs to:
 {}", v);
 }
@@ -154,9 +154,9 @@ fn the_address_is_registered_before_the_fetch_state_uses_it() {
     // whatever the source is offering NOW. Reading the port directly would
     // return the value the next request asked for.
     let v = compile(LOOKUP);
-    assert!(v.contains("reg [7:0] a_r;"), "{}", v);
-    assert!(v.contains("= table_[a_r];"), "{}", v);
-    assert!(!v.contains("table_[req_item]"), "{}", v);
+    assert!(v.contains("reg [7:0] v_a_r;"), "{}", v);
+    assert!(v.contains("= v_table[v_a_r];"), "{}", v);
+    assert!(!v.contains("v_table[v_req_item]"), "{}", v);
 }
 
 #[test]
@@ -177,9 +177,9 @@ fn a_bram_takes_reads_and_writes_on_different_paths() {
     ));
     assert!(v.contains("block RAM"), "{}", v);
     // Both ports in one clocked block, which is the simple-dual-port template.
-    assert!(v.contains("table_[addr_r] <= din_item;"), "{}", v);
-    assert!(v.contains("table__q <= table_["), "{}", v);
-    let block = v.split("// table_ [0:255]").nth(1).expect("the memory block");
+    assert!(v.contains("v_table[v_addr_r] <= v_din_item;"), "{}", v);
+    assert!(v.contains("v_table_q <= v_table["), "{}", v);
+    let block = v.split("// v_table [0:255]").nth(1).expect("the memory block");
     let block = block.split("endmodule").next().expect("the end");
     assert_eq!(block.matches("always @(posedge clk)").count(), 1, "{}", block);
 }
@@ -198,9 +198,9 @@ fn a_bram_read_inside_an_expression_gets_a_state_of_its_own() {
         "    @send(resp, table[a])\n",
     ));
     // Receive, fetch, send -- the fetch is the state the cycle went into.
-    assert!(v.contains("in_s2"), "{}", v);
-    assert!(!v.contains("in_s3"), "{}", v);
-    assert!(v.contains("if (in_s1) table__q <= table_[a_r];"), "{}", v);
+    assert!(v.contains("v_in_s2"), "{}", v);
+    assert!(!v.contains("v_in_s3"), "{}", v);
+    assert!(v.contains("if (v_in_s1) v_table_q <= v_table[v_a_r];"), "{}", v);
 }
 
 #[test]
@@ -283,9 +283,9 @@ const TWO_READS: &str = concat!(
 fn two_reads_do_not_collapse_onto_one_register() {
     let v = compile(TWO_READS);
     // The sum is of two saved values, not of the output register twice.
-    assert!(!v.contains("m_q + m_q"), "the two reads collapsed:\n{}", v);
-    assert!(v.contains("x_r"), "{}", v);
-    assert!(v.contains("y_r"), "{}", v);
+    assert!(!v.contains("v_m_q + v_m_q"), "the two reads collapsed:\n{}", v);
+    assert!(v.contains("v_x_r"), "{}", v);
+    assert!(v.contains("v_y_r"), "{}", v);
 }
 
 #[test]
@@ -293,11 +293,11 @@ fn a_saved_read_is_captured_the_cycle_after_its_state() {
     let v = compile(TWO_READS);
     // The array is read at the clock edge that ENDS the state presenting the
     // address, so a copy taken on that state's firing takes the previous read.
-    assert!(v.contains("rd_valid_s1 <= in_s1"), "{}", v);
-    assert!(v.contains("x_r <= (rd_valid_s1 ?"), "{}", v);
+    assert!(v.contains("v_rd_valid_s1 <= v_in_s1"), "{}", v);
+    assert!(v.contains("v_x_r <= (v_rd_valid_s1 ?"), "{}", v);
     // And for the one cycle before the copy lands, the name is the register
     // itself -- otherwise the state right after the fetch could not use it.
-    assert!(v.contains("x_live = rd_valid_s1 ?"), "{}", v);
+    assert!(v.contains("v_x_live = v_rd_valid_s1 ?"), "{}", v);
 }
 
 #[test]
@@ -329,7 +329,7 @@ fn the_read_port_is_declared_when_two_states_share_it() {
         let Some(cond) = rest.split(')').next() else {
             continue;
         };
-        let is_temp = cond.starts_with('n') && cond[1..].chars().all(|c| c.is_ascii_digit());
+        let is_temp = cond.starts_with("w_") && cond[2..].chars().all(|c| c.is_ascii_digit());
         if is_temp {
             assert!(
                 v.contains(&format!("wire {} =", cond)),
@@ -359,10 +359,10 @@ fn reads_in_an_expression_each_get_a_state() {
         "    @send(o, s)\n",
     ));
     // Four states: receive, fetch, fetch, send.
-    assert!(v.contains("in_s3"), "{}", v);
-    assert!(!v.contains("in_s4"), "{}", v);
-    assert!(v.contains("rd_valid_s1"), "{}", v);
-    assert!(v.contains("rd_valid_s2"), "{}", v);
+    assert!(v.contains("v_in_s3"), "{}", v);
+    assert!(!v.contains("v_in_s4"), "{}", v);
+    assert!(v.contains("v_rd_valid_s1"), "{}", v);
+    assert!(v.contains("v_rd_valid_s2"), "{}", v);
 }
 
 #[test]
@@ -374,9 +374,9 @@ fn a_read_in_a_sent_value_is_lifted() {
         "    let i = @rcv(a)\n",
         "    @send(o, m[i])\n",
     ));
-    assert!(v.contains("m_q"), "{}", v);
+    assert!(v.contains("v_m_q"), "{}", v);
     // Receive, fetch, send.
-    assert!(v.contains("in_s2"), "{}", v);
+    assert!(v.contains("v_in_s2"), "{}", v);
 }
 
 #[test]
@@ -393,8 +393,8 @@ fn a_read_inside_a_branch_stays_in_that_branch() {
         "    else\n",
         "      @send(o, 32'd0)\n",
     ));
-    assert!(v.contains("m_q"), "{}", v);
-    assert!(v.contains("branch_s0"), "{}", v);
+    assert!(v.contains("v_m_q"), "{}", v);
+    assert!(v.contains("v_branch_s0"), "{}", v);
 }
 
 #[test]
@@ -410,7 +410,7 @@ fn a_write_target_is_not_lifted_as_a_read() {
         "    m[i] = x\n",
         "    @send(o, 32'd0)\n",
     ));
-    assert!(v.contains("m[i_r] <="), "{}", v);
+    assert!(v.contains("v_m[v_i_r] <="), "{}", v);
 }
 
 // ---- what the annotation says when it is wrong ---------------------------
@@ -490,17 +490,17 @@ fn a_bram_read_spans_a_stage_cut() {
     let v = compile(SEQ_LOOKUP);
     // The array and its output register, in the memory's own clocked block --
     // the shape a synthesizer infers block RAM from.
-    assert!(v.contains("reg [31:0] tbl [0:31];"), "{}", v);
-    assert!(v.contains("reg [31:0] tbl_q;"), "{}", v);
-    assert!(v.contains("if (tbl_re) tbl_q <= tbl["), "{}", v);
+    assert!(v.contains("reg [31:0] v_tbl [0:31];"), "{}", v);
+    assert!(v.contains("reg [31:0] v_tbl_q;"), "{}", v);
+    assert!(v.contains("if (v_tbl_re) v_tbl_q <= v_tbl["), "{}", v);
 }
 
 #[test]
 fn the_memorys_register_is_the_pipeline_register() {
-    // No `v_s1`. The name the read bound crosses the cut in `tbl_q`, and a
+    // No `v_v_s1`. The name the read bound crosses the cut in `v_tbl_q`, and a
     // register of our own beside it would pair the value with the item behind.
     let v = compile(SEQ_LOOKUP);
-    assert!(!v.contains("v_s1"), "a second register for the read:\n{}", v);
+    assert!(!v.contains("v_v_s1"), "a second register for the read:\n{}", v);
 }
 
 #[test]
@@ -508,8 +508,8 @@ fn the_read_enable_follows_the_shift() {
     // A memory that kept reading through a stall would have moved on to the
     // item behind by the time the stall lifted.
     let v = compile(SEQ_LOOKUP);
-    assert!(v.contains("wire tbl_re = "), "{}", v);
-    assert!(v.contains("& shift0;"), "{}", v);
+    assert!(v.contains("wire v_tbl_re = "), "{}", v);
+    assert!(v.contains("& v_shift0;"), "{}", v);
 }
 
 #[test]
@@ -562,8 +562,8 @@ fn a_table_may_be_read_from_several_stages() {
         "  |||\n",
         "  @send(val, x + y)\n",
     ));
-    assert!(v.contains("wire tbl_re1 = v0 & shift1;"), "{}", v);
-    assert!(v.contains("x_s2 <= (shift1 ? tbl_q0 : x_s2);"), "{}", v);
+    assert!(v.contains("wire v_tbl_re1 = v_v0 & v_shift1;"), "{}", v);
+    assert!(v.contains("v_x_s2 <= (v_shift1 ? v_tbl_q0 : v_x_s2);"), "{}", v);
 }
 
 #[test]
@@ -582,10 +582,10 @@ fn a_table_takes_a_read_port_per_read_in_one_stage() {
         "  |||\n",
         "  @send(val, x + y)\n",
     ));
-    assert!(v.contains("reg [31:0] tbl_q0;"), "{}", v);
-    assert!(v.contains("reg [31:0] tbl_q1;"), "{}", v);
-    assert!(v.contains("if (tbl_re0) tbl_q0 <= tbl["), "{}", v);
-    assert!(v.contains("if (tbl_re1) tbl_q1 <= tbl["), "{}", v);
+    assert!(v.contains("reg [31:0] v_tbl_q0;"), "{}", v);
+    assert!(v.contains("reg [31:0] v_tbl_q1;"), "{}", v);
+    assert!(v.contains("if (v_tbl_re0) v_tbl_q0 <= v_tbl["), "{}", v);
+    assert!(v.contains("if (v_tbl_re1) v_tbl_q1 <= v_tbl["), "{}", v);
 }
 
 
@@ -622,11 +622,11 @@ fn a_write_is_gated_by_the_stage_that_owns_it_and_no_other() {
         "  |||\n",
         "  @send(val, y)\n",
     ));
-    let block = v.split("// tbl [0:31]").nth(1).expect("the memory block");
+    let block = v.split("// v_tbl [0:31]").nth(1).expect("the memory block");
     let block = block.split("endmodule").next().expect("the end");
-    assert!(block.contains("& shift0)"), "{}", block);
-    assert!(!block.contains("v0 & shift"), "gated by a stage that does not own it:\n{}", block);
-    assert!(!block.contains("v1 & shift"), "gated by a stage that does not own it:\n{}", block);
+    assert!(block.contains("& v_shift0)"), "{}", block);
+    assert!(!block.contains("v_v0 & v_shift"), "gated by a stage that does not own it:\n{}", block);
+    assert!(!block.contains("v_v1 & v_shift"), "gated by a stage that does not own it:\n{}", block);
 }
 
 #[test]
@@ -645,9 +645,9 @@ fn a_read_sees_a_write_above_it_in_the_same_stage() {
         "  |||\n",
         "  @send(val, v)\n",
     ));
-    assert!(v.contains("reg tbl_fwd0_s1;"), "{}", v);
-    assert!(v.contains("tbl_fwd0_s1 <= (shift0 ? (ra == wa) : tbl_fwd0_s1);"), "{}", v);
-    assert!(v.contains("tbl_fwd0_s1 ? tbl_wdata0_s1 : tbl_q"), "{}", v);
+    assert!(v.contains("reg v_tbl_fwd0_s1;"), "{}", v);
+    assert!(v.contains("v_tbl_fwd0_s1 <= (v_shift0 ? (v_ra == v_wa) : v_tbl_fwd0_s1);"), "{}", v);
+    assert!(v.contains("v_tbl_fwd0_s1 ? v_tbl_wdata0_s1 : v_tbl_q"), "{}", v);
 }
 
 #[test]
@@ -663,12 +663,12 @@ fn an_unconditional_write_to_the_address_read_needs_no_port_at_all() {
         "  |||\n",
         "  @send(val, v)\n",
     ));
-    assert!(!v.contains("tbl_q"), "a read port for a value already in hand:\n{}", v);
-    assert!(!v.contains("tbl_re"), "{}", v);
+    assert!(!v.contains("v_tbl_q"), "a read port for a value already in hand:\n{}", v);
+    assert!(!v.contains("v_tbl_re"), "{}", v);
     // The written value crosses the cut like any other stage-0 value.
-    assert!(v.contains("v_s1 <= (shift0 ? 32'd7 : v_s1);"), "{}", v);
+    assert!(v.contains("v_v_s1 <= (v_shift0 ? 32'd7 : v_v_s1);"), "{}", v);
     // And the memory is still written, for the items behind this one.
-    assert!(v.contains("tbl[req_item] <= 32'd7;"), "{}", v);
+    assert!(v.contains("v_tbl[v_req_item] <= 32'd7;"), "{}", v);
 }
 
 #[test]
@@ -699,19 +699,19 @@ fn a_lutram_read_in_a_sequence_costs_no_cut() {
         "  |||\n",
         "  @send(val, v)\n",
     ));
-    assert!(!v.contains("tbl_q"), "a lutram has no read register:\n{}", v);
+    assert!(!v.contains("v_tbl_q"), "a lutram has no read register:\n{}", v);
     // Two reads, two array reads, in the one stage that wrote them. A
     // synchronous read could not have done that at any price.
-    assert_eq!(v.matches("tbl[addr_item]").count(), 2, "{}", v);
+    assert_eq!(v.matches("v_tbl[v_addr_item]").count(), 2, "{}", v);
     // And nothing clocked at all: no write port, and reads that are wires.
-    assert!(!v.contains("// tbl "), "{}", v);
+    assert!(!v.contains("// v_tbl "), "{}", v);
 }
 
 #[test]
 fn a_read_two_stages_on_crosses_like_anything_else() {
-    // `tbl_q` holds this item's answer for exactly one shift, so a use two
+    // `v_tbl_q` holds this item's answer for exactly one shift, so a use two
     // stages down needs the ordinary crossing register -- captured from
-    // `tbl_q` at the SECOND cut, not the first.
+    // `v_tbl_q` at the SECOND cut, not the first.
     let v = compile(concat!(
         "sequence s (addr: buffer in u5, val: buffer out u32)\n",
         "  var tbl: #[impl(bram)] [u32; 32]\n",
@@ -722,8 +722,8 @@ fn a_read_two_stages_on_crosses_like_anything_else() {
         "  |||\n",
         "  @send(val, v + w)\n",
     ));
-    assert!(v.contains("v_s2 <= (shift1 ? tbl_q : v_s2);"), "{}", v);
-    assert!(!v.contains("v_s1"), "registered at the first cut too:\n{}", v);
+    assert!(v.contains("v_v_s2 <= (v_shift1 ? v_tbl_q : v_v_s2);"), "{}", v);
+    assert!(!v.contains("v_v_s1"), "registered at the first cut too:\n{}", v);
 }
 
 #[test]
@@ -781,9 +781,9 @@ fn a_lutram_read_sees_a_write_above_it_in_the_same_state() {
     ));
     // Unconditional and the same address, so the read IS the written value and
     // the array read folds away entirely.
-    assert!(!v.contains("= cells[req_item];"), "still reads the stale array:
+    assert!(!v.contains("= v_cells[v_req_item];"), "still reads the stale array:
 {}", v);
-    assert!(v.contains("cells[req_item] <= 32'd7;"), "{}", v);
+    assert!(v.contains("v_cells[v_req_item] <= 32'd7;"), "{}", v);
 }
 
 #[test]
@@ -812,9 +812,9 @@ fn a_guarded_write_forwards_under_its_own_guard() {
     ));
     // The read takes the pending write only where the guard held AND the
     // addresses matched; otherwise the array, as before.
-    assert!(v.contains("(b == "), "no address comparison:
+    assert!(v.contains("(v_b == "), "no address comparison:
 {}", v);
-    assert!(v.contains("cells[b]"), "{}", v);
+    assert!(v.contains("v_cells[v_b]"), "{}", v);
 }
 
 #[test]
@@ -835,7 +835,7 @@ fn a_read_with_no_write_above_it_is_untouched() {
         "    @send(dout, v)
 ",
     ));
-    assert!(v.contains("wire [31:0] v = cells[req_item];"), "{}", v);
+    assert!(v.contains("wire [31:0] v_v = v_cells[v_req_item];"), "{}", v);
 }
 
 // ---- write ports are plural -----------------------------------------------
@@ -860,8 +860,8 @@ fn two_writes_in_a_row_are_two_ports() {
         "    cells[a + 4'd1] = 32'd9\n",
         "    @send(dout, 32'd0)\n",
     ));
-    assert!(v.contains("cells[req_item] <= 32'd7;"), "{}", v);
-    assert!(v.contains("cells[(req_item + 4'd1)] <= 32'd9;"), "{}", v);
+    assert!(v.contains("v_cells[v_req_item] <= 32'd7;"), "{}", v);
+    assert!(v.contains("v_cells[(v_req_item + 4'd1)] <= 32'd9;"), "{}", v);
     assert!(v.contains("2 sync write ports"), "{}", v);
 }
 
@@ -973,35 +973,35 @@ fn without_the_flag_the_ports_are_emitted_as_written() {
     // Which is what an ASIC memory compiler wants: a real two-write cell is
     // smaller and faster than anything built out of one-write blocks.
     let v = compile(TWO_WRITE_BRAM);
-    assert!(v.contains("reg [31:0] vals [0:31];"), "{}", v);
-    assert!(v.contains("vals[a] <= cmd_item;"), "{}", v);
-    assert!(v.contains("vals[b] <= 32'd9;"), "{}", v);
-    assert!(!v.contains("vals_lvt"), "{}", v);
+    assert!(v.contains("reg [31:0] v_vals [0:31];"), "{}", v);
+    assert!(v.contains("v_vals[v_a] <= v_cmd_item;"), "{}", v);
+    assert!(v.contains("v_vals[v_b] <= 32'd9;"), "{}", v);
+    assert!(!v.contains("v_vals_lvt"), "{}", v);
 }
 
 #[test]
 fn the_flag_builds_banks_and_a_live_value_table() {
     let v = compile_lvt(TWO_WRITE_BRAM);
     // One bank per write port, replicated per read port.
-    assert!(v.contains("reg [31:0] vals_b0r0 [0:31];"), "{}", v);
-    assert!(v.contains("reg [31:0] vals_b1r0 [0:31];"), "{}", v);
+    assert!(v.contains("reg [31:0] v_vals_b0r0 [0:31];"), "{}", v);
+    assert!(v.contains("reg [31:0] v_vals_b1r0 [0:31];"), "{}", v);
     // Each write goes to its own bank and stamps the table.
-    assert!(v.contains("vals_b0r0[a] <= cmd_item;"), "{}", v);
-    assert!(v.contains("vals_lvt[a] <= 1'd0;"), "{}", v);
-    assert!(v.contains("vals_b1r0[b] <= 32'd9;"), "{}", v);
-    assert!(v.contains("vals_lvt[b] <= 1'd1;"), "{}", v);
+    assert!(v.contains("v_vals_b0r0[v_a] <= v_cmd_item;"), "{}", v);
+    assert!(v.contains("v_vals_lvt[v_a] <= 1'd0;"), "{}", v);
+    assert!(v.contains("v_vals_b1r0[v_b] <= 32'd9;"), "{}", v);
+    assert!(v.contains("v_vals_lvt[v_b] <= 1'd1;"), "{}", v);
     // The read fetches every bank and the table on one enable, and the table
     // picks which answer is current.
-    assert!(v.contains("vals_lvt_q0 <= vals_lvt["), "{}", v);
+    assert!(v.contains("v_vals_lvt_q0 <= v_vals_lvt["), "{}", v);
     assert!(
-        v.contains("assign vals_q = (vals_lvt_q0 == 1'd0) ? vals_b0r0_q : vals_b1r0_q;"),
+        v.contains("assign v_vals_q = (v_vals_lvt_q0 == 1'd0) ? v_vals_b0r0_q : v_vals_b1r0_q;"),
         "{}",
         v
     );
     // The table is the only array reset: resetting a bank is what stops a
     // block RAM being inferred, which is the whole point of doing this.
-    assert!(v.contains("vals_lvt[vals_ix] <= 1'd0;"), "{}", v);
-    assert!(!v.contains("vals_b0r0[vals_ix]"), "{}", v);
+    assert!(v.contains("v_vals_lvt[v_vals_ix] <= 1'd0;"), "{}", v);
+    assert!(!v.contains("v_vals_b0r0[v_vals_ix]"), "{}", v);
 }
 
 #[test]
@@ -1019,12 +1019,12 @@ fn the_flag_replicates_a_bank_per_read_port() {
     ));
     for bank in 0..2 {
         for read in 0..2 {
-            let arr = format!("vals_b{}r{}", bank, read);
+            let arr = format!("v_vals_b{}r{}", bank, read);
             assert!(v.contains(&format!("reg [31:0] {} [0:31];", arr)), "{}: {}", arr, v);
         }
     }
-    assert!(v.contains("assign vals_q0 = "), "{}", v);
-    assert!(v.contains("assign vals_q1 = "), "{}", v);
+    assert!(v.contains("assign v_vals_q0 = "), "{}", v);
+    assert!(v.contains("assign v_vals_q1 = "), "{}", v);
 }
 
 #[test]
@@ -1032,8 +1032,8 @@ fn the_flag_leaves_a_single_write_bram_alone() {
     // One write port needs no banking: several reads of one write stream is a
     // replication every FPGA synthesizer already does by itself.
     let v = compile_lvt(LOOKUP);
-    assert!(!v.contains("table__lvt"), "{}", v);
-    assert!(v.contains("if (in_s1) table__q <= table_[a_r];"), "{}", v);
+    assert!(!v.contains("v_table_lvt"), "{}", v);
+    assert!(v.contains("if (v_in_s1) v_table_q <= v_table[v_a_r];"), "{}", v);
 }
 
 #[test]
@@ -1105,9 +1105,9 @@ fn a_lane_of_an_element_is_writable_on_an_async_memory() {
     ));
     // The element is read back and written whole, and the lane the source
     // named picks which part of it the new byte reaches.
-    assert!(v.contains("= t[addr_r]"), "{}", v);
-    assert!(v.contains("t[addr_r] <="), "{}", v);
-    assert!(v.contains("lane_r =="), "{}", v);
+    assert!(v.contains("= v_t[v_addr_r]"), "{}", v);
+    assert!(v.contains("v_t[v_addr_r] <="), "{}", v);
+    assert!(v.contains("v_lane_r =="), "{}", v);
 }
 
 #[test]
@@ -1200,9 +1200,9 @@ fn a_nested_write_still_lifts_a_synchronous_read_in_its_address() {
         "    @send(resp, t[4'd0][2'd1])\n",
     ));
     // `u`'s read kept its state and its output register.
-    assert!(v.contains("u_q <= u["), "{}", v);
+    assert!(v.contains("v_u_q <= v_u["), "{}", v);
     // `t`'s target stayed a target: it is written, not loaded and assigned to.
-    assert!(v.lines().any(|l| l.contains("t[") && l.contains("<=")), "{}", v);
+    assert!(v.lines().any(|l| l.contains("v_t[") && l.contains("<=")), "{}", v);
 }
 
 #[test]

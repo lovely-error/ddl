@@ -575,14 +575,14 @@ fn a_merge_arbitrates_in_rotation() {
     // Rotating, not fixed. A fixed priority is smaller and starves input 1
     // whenever input 0 is busy, which for two requesters sharing a bus is the
     // bug an arbiter exists to not have.
-    assert!(v.contains("reg turn;"), "{}", v);
+    assert!(v.contains("reg v_turn;"), "{}", v);
     assert!(
-        v.contains("wire grant0 = i0_offered & ((turn == 1'b0) | ((turn == 1'b1) & (!i1_offered)));"),
+        v.contains("wire v_grant0 = v_i0_offered & ((v_turn == 1'b0) | ((v_turn == 1'b1) & (!v_i1_offered)));"),
         "{}",
         v
     );
     // Whoever went this time goes last next time.
-    assert!(v.contains("turn <="), "{}", v);
+    assert!(v.contains("v_turn <="), "{}", v);
 }
 
 #[test]
@@ -600,10 +600,10 @@ fn only_one_input_of_a_merge_is_granted() {
     // Each input advances only on its OWN transfer. Advancing both would drop
     // one of the two items, which is the failure the whole handshake exists to
     // make impossible.
-    assert!(v.contains("wire take0 = grant0 & push;"), "{}", v);
-    assert!(v.contains("wire take1 = grant1 & push;"), "{}", v);
-    assert!(v.contains("i0_rsalt_q <= (take0 ?"), "{}", v);
-    assert!(v.contains("i1_rsalt_q <= (take1 ?"), "{}", v);
+    assert!(v.contains("wire v_take0 = v_grant0 & v_push;"), "{}", v);
+    assert!(v.contains("wire v_take1 = v_grant1 & v_push;"), "{}", v);
+    assert!(v.contains("v_i0_rsalt_q <= (v_take0 ?"), "{}", v);
+    assert!(v.contains("v_i1_rsalt_q <= (v_take1 ?"), "{}", v);
 }
 
 #[test]
@@ -622,10 +622,10 @@ fn a_split_takes_only_when_every_sink_has_room() {
     // A slot per sink, and the input waits for the slowest. ANDing the sinks'
     // READYS instead would put each consumer's logic in every other one's
     // timing path -- the coupling the salt protocol exists to remove.
-    assert!(v.contains("wire all_room = (!o0_full) & (!o1_full);"), "{}", v);
-    assert!(v.contains("wire take = (!i_empty) & all_room;"), "{}", v);
-    assert!(v.contains("reg [31:0] o0_e0;"), "{}", v);
-    assert!(v.contains("reg [31:0] o1_e0;"), "{}", v);
+    assert!(v.contains("wire v_all_room = (!v_o0_full) & (!v_o1_full);"), "{}", v);
+    assert!(v.contains("wire v_take = (!v_i_empty) & v_all_room;"), "{}", v);
+    assert!(v.contains("reg [31:0] v_o0_e0;"), "{}", v);
+    assert!(v.contains("reg [31:0] v_o1_e0;"), "{}", v);
 }
 
 #[test]
@@ -642,9 +642,9 @@ fn a_combinator_never_depends_on_the_ready_coming_back() {
     ));
     // Every published salt is a register read, which is what makes rule 3
     // hold by construction rather than by review.
-    assert!(v.contains("assign o0_wsalt = o0_wsalt_q;"), "{}", v);
-    assert!(v.contains("assign o1_wsalt = o1_wsalt_q;"), "{}", v);
-    assert!(v.contains("assign i_rsalt = i_rsalt_q;"), "{}", v);
+    assert!(v.contains("assign o0_wsalt = v_o0_wsalt_q;"), "{}", v);
+    assert!(v.contains("assign o1_wsalt = v_o1_wsalt_q;"), "{}", v);
+    assert!(v.contains("assign i_rsalt = v_i_rsalt_q;"), "{}", v);
 }
 
 #[test]
@@ -660,9 +660,9 @@ fn a_three_way_merge_rotates_over_three_starts() {
         )
     ));
     assert!(v.contains("module ddl_merge_3x32 ("), "{}", v);
-    assert!(v.contains("grant2"), "{}", v);
+    assert!(v.contains("v_grant2"), "{}", v);
     // Under start 2 the order is 2, 0, 1: input 0 waits only on input 2.
-    assert!(v.contains("((turn == 2'd2) & (!i2_offered))"), "{}", v);
+    assert!(v.contains("((v_turn == 2'd2) & (!v_i2_offered))"), "{}", v);
 }
 
 #[test]
@@ -869,7 +869,7 @@ fn the_same_loop_is_live_once_the_feedback_is_optional() {
     assert!(v.contains("module acc ("), "{}", v);
     assert!(v.contains("module hold ("), "{}", v);
     // The feedback pipe is optional, so it is not part of what paces `acc`.
-    assert!(v.contains("wire take = x_present & shift0;"), "{}", v);
+    assert!(v.contains("wire v_take = v_x_present & v_shift0;"), "{}", v);
 }
 
 /// The same loop with `acc`'s whole body up to the caller, which decides how

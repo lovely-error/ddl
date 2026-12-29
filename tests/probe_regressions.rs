@@ -227,8 +227,8 @@ fn selection_bases_remain_signals_and_register_names_are_unique() {
     assert!(!selects.contains("[7:0][7]"));
     assert!(!selects.contains("(v >> k)["));
     let names = emit(include_str!("probes/p11.ddl"), &[]);
-    assert!(names.contains("reg [7:0] ans_data_1;"));
-    assert!(names.contains("assign ans_data = {ans_e1, ans_e0};"));
+    assert!(names.contains("reg [7:0] v_ans_data;"));
+    assert!(names.contains("assign ans_data = {v_ans_e1, v_ans_e0};"));
 }
 
 #[test]
