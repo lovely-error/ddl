@@ -304,6 +304,7 @@ fn the_checked_in_verilog_is_what_this_compiler_produces() {
             crossings: Vec::new(),
             lvt_bram,
             export,
+            ..ddl::verilog::EmitOptions::default()
         };
         let fresh = match ddl::driver::compile_to_verilog(&map, &opts) {
             Ok(v) => v,

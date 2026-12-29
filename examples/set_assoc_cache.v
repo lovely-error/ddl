@@ -11,12 +11,12 @@ module hash_index__u16__16 (
 );
 
   wire [19:0] v_padded = {{4{1'b0}}, key};
-  wire [19:0] w_14 = v_padded >> 1'b0;
-  wire [19:0] w_20 = v_padded >> 3'd4;
-  wire [19:0] w_26 = v_padded >> 4'd8;
-  wire [19:0] w_32 = v_padded >> 4'hC;
+  wire [19:0] w_8 = v_padded >> 1'b0;
+  wire [19:0] w_12 = v_padded >> 3'd4;
+  wire [19:0] w_16 = v_padded >> 4'd8;
+  wire [19:0] w_20 = v_padded >> 4'hC;
 
-  assign result = ((((4'd0 ^ (w_14[3:0])) ^ (w_20[3:0])) ^ (w_26[3:0])) ^ (w_32[3:0]));
+  assign result = ((((4'd0 ^ (w_8[3:0])) ^ (w_12[3:0])) ^ (w_16[3:0])) ^ (w_20[3:0]));
 
 endmodule
 
@@ -26,15 +26,15 @@ module TreePlru__4__touch (
     input  [1:0] way
 );
 
-  wire [1:0] w_10 = way >> 1'b1;
-  wire v_b = w_10[0];
+  wire [1:0] w_4 = way >> 1'b1;
+  wire v_b = w_4[0];
   wire [2:0] v_mask = ({{2{1'b0}}, 1'b1}) << 4'd0;
-  wire [2:0] w_22 = v_b ? {(self[2:0] & (~v_mask))} : {(self[2:0] | v_mask)};
-  wire [1:0] w_35 = way >> 1'b0;
-  wire v_b_1 = w_35[0];
-  wire [2:0] v_mask_1 = ({{2{1'b0}}, 1'b1}) << (((4'd0 << 1'b1) + 4'd1) + ({{3{1'b0}}, v_b}));
+  wire [2:0] w_16 = v_b ? {(self[2:0] & (~v_mask))} : {(self[2:0] | v_mask)};
+  wire [1:0] w_24 = way >> 1'b0;
+  wire v__local1_b = w_24[0];
+  wire [2:0] v__local2_mask = ({{2{1'b0}}, 1'b1}) << (((4'd0 << 1'b1) + 4'd1) + ({{3{1'b0}}, v_b}));
 
-  assign self_out = (v_b_1 ? {(w_22[2:0] & (~v_mask_1))} : {(w_22[2:0] | v_mask_1)});
+  assign self_out = (v__local1_b ? {(w_16[2:0] & (~v__local2_mask))} : {(w_16[2:0] | v__local2_mask)});
 
 endmodule
 
@@ -43,12 +43,12 @@ module TreePlru__4__victim (
     output [1:0] result
 );
 
-  wire [2:0] w_10 = self[2:0] >> 4'd0;
-  wire v_dir = w_10[0];
-  wire [2:0] w_25 = self[2:0] >> (((4'd0 << 1'b1) + 4'd1) + ({{3{1'b0}}, v_dir}));
-  wire v_dir_1 = w_25[0];
+  wire [2:0] w_7 = self[2:0] >> 4'd0;
+  wire v_dir = w_7[0];
+  wire [2:0] w_20 = self[2:0] >> (((4'd0 << 1'b1) + 4'd1) + ({{3{1'b0}}, v_dir}));
+  wire v__local0_dir = w_20[0];
 
-  assign result = ((((2'd0 << 1'b1) | ({{1{1'b0}}, v_dir})) << 1'b1) | ({{1{1'b0}}, v_dir_1}));
+  assign result = ((((2'd0 << 1'b1) | ({{1{1'b0}}, v_dir})) << 1'b1) | ({{1{1'b0}}, v__local0_dir}));
 
 endmodule
 
@@ -94,9 +94,9 @@ module SetAssocServer__u16__u32__16__4 (
   reg [3:0] v___s0_hits;
   reg [127:0] v___s0_vals;
   reg [2:0] v___s0_p;
-  reg [191:0] v___s1_row;
-  reg [2:0] v___s1_p;
   reg [3:0] v___s1_hits;
+  reg [2:0] v___s1_p;
+  reg [191:0] v___s1_row;
   reg v___s2_ret;
   reg [3:0] v___s2_hits;
 
@@ -111,7 +111,7 @@ module SetAssocServer__u16__u32__16__4 (
   wire v_req_ridx = v_req_rsalt_q[0] ^ v_req_rsalt_q[1];
   wire [49:0] v_req_item = v_req_ridx ? req_data[99:50] : req_data[49:0];
   wire v_rsp_full = v_rsp_wsalt_q == (~rsp_rsalt);
-  wire w_29 = !v_rsp_full;
+  wire w_27 = !v_rsp_full;
   wire v_rsp_widx = v_rsp_wsalt_q[0] ^ v_rsp_wsalt_q[1];
   wire v_in_s0 = v_state == 5'd0;
   wire v_in_s1 = v_state == 5'd1;
@@ -138,174 +138,175 @@ module SetAssocServer__u16__u32__16__4 (
   wire v_in_s22 = v_state == 5'h16;
   wire v_in_s23 = v_state == 5'h17;
   wire v_fire_s0 = v_in_s0 & (!v_req_empty);
-  wire v_fire_s5 = v_in_s5 & w_29;
-  wire v_fire_s6 = v_in_s6 & w_29;
-  wire v_fire_s12 = v_in_s12 & w_29;
-  wire v_fire_s17 = v_in_s17 & w_29;
-  wire v_fire_s18 = v_in_s18 & w_29;
-  wire v_fire_s23 = v_in_s23 & w_29;
+  wire v_fire_s5 = v_in_s5 & w_27;
+  wire v_fire_s6 = v_in_s6 & w_27;
+  wire v_fire_s12 = v_in_s12 & w_27;
+  wire v_fire_s17 = v_in_s17 & w_27;
+  wire v_fire_s18 = v_in_s18 & w_27;
+  wire v_fire_s23 = v_in_s23 & w_27;
   wire [1:0] v_sel_s0 = v_req_item[49:48];
   wire [15:0] v_k = v_req_item[47:32];
+  wire [47:0] v_e = v_req_item[47:0];
   wire [15:0] v__local0_k = v_req_item[47:32];
   wire [19:0] v_padded = {{4{1'b0}}, v___s0_key_r};
-  wire [19:0] w_118 = v_padded >> 1'b0;
-  wire [19:0] w_124 = v_padded >> 3'd4;
-  wire [19:0] w_130 = v_padded >> 4'd8;
-  wire [19:0] w_136 = v_padded >> 4'hC;
-  wire [3:0] v___s0_s = (((4'd0 ^ (w_118[3:0])) ^ (w_124[3:0])) ^ (w_130[3:0])) ^ (w_136[3:0]);
+  wire [19:0] w_109 = v_padded >> 1'b0;
+  wire [19:0] w_113 = v_padded >> 3'd4;
+  wire [19:0] w_117 = v_padded >> 4'd8;
+  wire [19:0] w_121 = v_padded >> 4'hC;
+  wire [3:0] v___s0_s = (((4'd0 ^ (w_109[3:0])) ^ (w_113[3:0])) ^ (w_117[3:0])) ^ (w_121[3:0]);
   wire [3:0] v___s0_vmask = v_cache__valid[v___s0_s];
   wire v_branch_s2 = v___s0_vmask == 4'd0;
-  wire [191:0] w_149 = v_cache__entries_q;
-  wire [191:0] v___s0_row_live = v_rd_valid_s7 ? w_149 : v___s0_row_r;
-  wire [3:0] v___s0_hits_1 = 4'd0;
-  wire [127:0] v___s0_vals_1 = 128'd0;
-  wire [3:0] w_158 = v___s0_vmask_r >> 1'b0;
-  wire [47:0] w_160 = v___s0_row_live[47:0];
-  wire [3:0] w_165 = {v___s0_hits_1[3:1], ((w_158[0]) & (w_160[47:32] == v___s0_key_r))};
-  wire [47:0] w_166 = v___s0_row_live[47:0];
-  wire [127:0] w_169 = {v___s0_vals_1[127:32], w_166[31:0]};
-  wire [3:0] w_171 = v___s0_vmask_r >> 1'b1;
-  wire [47:0] w_173 = v___s0_row_live[95:48];
-  wire [3:0] w_179 = {w_165[3:2], ((w_171[0]) & (w_173[47:32] == v___s0_key_r)), w_165[0]};
-  wire [47:0] w_180 = v___s0_row_live[95:48];
-  wire [127:0] w_184 = {w_169[127:64], w_180[31:0], w_169[31:0]};
-  wire [3:0] w_186 = v___s0_vmask_r >> 2'd2;
-  wire [47:0] w_188 = v___s0_row_live[143:96];
-  wire [3:0] w_194 = {w_179[3], ((w_186[0]) & (w_188[47:32] == v___s0_key_r)), w_179[1:0]};
-  wire [47:0] w_195 = v___s0_row_live[143:96];
-  wire [127:0] w_199 = {w_184[127:96], w_195[31:0], w_184[63:0]};
-  wire [3:0] w_201 = v___s0_vmask_r >> 2'd3;
-  wire [47:0] w_203 = v___s0_row_live[191:144];
-  wire [3:0] w_208 = {((w_201[0]) & (w_203[47:32] == v___s0_key_r)), w_194[2:0]};
-  wire [47:0] w_209 = v___s0_row_live[191:144];
-  wire w_213 = w_208[0];
-  wire w_214 = w_208[1];
-  wire w_215 = w_208[2];
-  wire w_216 = w_208[3];
-  wire w_217 = w_213 | w_214;
-  wire w_220 = w_215 | w_216;
-  wire v_branch_s8 = w_217 | w_220;
-  wire [1:0] v___s0_way = {((!w_217) & w_220), (w_217 ? ((!w_213) & w_214) : ((!w_215) & w_216))};
+  wire [191:0] w_134 = v_cache__entries_q;
+  wire [191:0] v___s0_row_live = v_rd_valid_s7 ? w_134 : v___s0_row_r;
+  wire [3:0] w_140 = 4'd0;
+  wire [127:0] w_141 = 128'd0;
+  wire [3:0] w_143 = v___s0_vmask_r >> 1'b0;
+  wire [47:0] w_145 = v___s0_row_live[47:0];
+  wire [3:0] w_150 = {w_140[3:1], ((w_143[0]) & (w_145[47:32] == v___s0_key_r))};
+  wire [47:0] w_151 = v___s0_row_live[47:0];
+  wire [127:0] w_154 = {w_141[127:32], w_151[31:0]};
+  wire [3:0] w_156 = v___s0_vmask_r >> 1'b1;
+  wire [47:0] w_158 = v___s0_row_live[95:48];
+  wire [3:0] w_164 = {w_150[3:2], ((w_156[0]) & (w_158[47:32] == v___s0_key_r)), w_150[0]};
+  wire [47:0] w_165 = v___s0_row_live[95:48];
+  wire [127:0] w_169 = {w_154[127:64], w_165[31:0], w_154[31:0]};
+  wire [3:0] w_171 = v___s0_vmask_r >> 2'd2;
+  wire [47:0] w_173 = v___s0_row_live[143:96];
+  wire [3:0] w_179 = {w_164[3], ((w_171[0]) & (w_173[47:32] == v___s0_key_r)), w_164[1:0]};
+  wire [47:0] w_180 = v___s0_row_live[143:96];
+  wire [127:0] w_184 = {w_169[127:96], w_180[31:0], w_169[63:0]};
+  wire [3:0] w_186 = v___s0_vmask_r >> 2'd3;
+  wire [47:0] w_188 = v___s0_row_live[191:144];
+  wire [3:0] w_193 = {((w_186[0]) & (w_188[47:32] == v___s0_key_r)), w_179[2:0]};
+  wire [47:0] w_194 = v___s0_row_live[191:144];
+  wire w_198 = w_193[0];
+  wire w_199 = w_193[1];
+  wire w_200 = w_193[2];
+  wire w_201 = w_193[3];
+  wire w_202 = w_198 | w_199;
+  wire w_205 = w_200 | w_201;
+  wire v_branch_s8 = w_202 | w_205;
+  wire [1:0] v___s0_way = {((!w_202) & w_205), (w_202 ? ((!w_198) & w_199) : ((!w_200) & w_201))};
   wire [2:0] v___s0_p_1 = v_cache__plru[v___s0_s_r];
-  wire [1:0] w_242 = v___s0_way_r >> 1'b1;
-  wire v_b = w_242[0];
+  wire [1:0] w_221 = v___s0_way_r >> 1'b1;
+  wire v_b = w_221[0];
   wire [2:0] v_mask = ({{2{1'b0}}, 1'b1}) << 4'd0;
-  wire [2:0] w_254 = v_b ? {(v___s0_p_1[2:0] & (~v_mask))} : {(v___s0_p_1[2:0] | v_mask)};
-  wire [1:0] w_267 = v___s0_way_r >> 1'b0;
-  wire v_b_1 = w_267[0];
-  wire [2:0] v_mask_1 = ({{2{1'b0}}, 1'b1}) << (((4'd0 << 1'b1) + 4'd1) + ({{3{1'b0}}, v_b}));
-  wire [2:0] w_279 = v_b_1 ? {(w_254[2:0] & (~v_mask_1))} : {(w_254[2:0] | v_mask_1)};
+  wire [2:0] w_233 = v_b ? {(v___s0_p_1[2:0] & (~v_mask))} : {(v___s0_p_1[2:0] | v_mask)};
+  wire [1:0] w_241 = v___s0_way_r >> 1'b0;
+  wire v__local1_b = w_241[0];
+  wire [2:0] v__local2_mask = ({{2{1'b0}}, 1'b1}) << (((4'd0 << 1'b1) + 4'd1) + ({{3{1'b0}}, v_b}));
+  wire [2:0] w_253 = v__local1_b ? {(w_233[2:0] & (~v__local2_mask))} : {(w_233[2:0] | v__local2_mask)};
   wire v_sel_s4 = v___s0_ret[32];
   wire [31:0] v_v = v___s0_ret[31:0];
   wire [15:0] v___s1_key = v_e_r[47:32];
   wire [31:0] v___s1_val = v_e_r[31:0];
   wire [19:0] v_padded_1 = {{4{1'b0}}, v___s1_key};
-  wire [19:0] w_343 = v_padded_1 >> 1'b0;
-  wire [19:0] w_349 = v_padded_1 >> 3'd4;
-  wire [19:0] w_355 = v_padded_1 >> 4'd8;
-  wire [19:0] w_361 = v_padded_1 >> 4'hC;
-  wire [3:0] v___s1_s = (((4'd0 ^ (w_343[3:0])) ^ (w_349[3:0])) ^ (w_355[3:0])) ^ (w_361[3:0]);
+  wire [19:0] w_310 = v_padded_1 >> 1'b0;
+  wire [19:0] w_314 = v_padded_1 >> 3'd4;
+  wire [19:0] w_318 = v_padded_1 >> 4'd8;
+  wire [19:0] w_322 = v_padded_1 >> 4'hC;
+  wire [3:0] v___s1_s = (((4'd0 ^ (w_310[3:0])) ^ (w_314[3:0])) ^ (w_318[3:0])) ^ (w_322[3:0]);
   wire [3:0] v___s1_vmask = v_cache__valid[v___s1_s];
-  wire [191:0] w_365 = v_cache__entries_q;
-  wire [191:0] v___s1_row_init_live = v_rd_valid_s11 ? w_365 : v___s1_row_init_r;
+  wire [191:0] w_326 = v_cache__entries_q;
+  wire [191:0] v___s1_row_init_live = v_rd_valid_s11 ? w_326 : v___s1_row_init_r;
   wire [2:0] v___s1_p_1 = v_cache__plru[v___s1_s_r];
-  wire [3:0] v___s1_hits_1 = 4'd0;
-  wire [3:0] w_378 = v___s1_vmask_r >> 1'b0;
-  wire [47:0] w_380 = v___s1_row_init_live[47:0];
-  wire [3:0] w_385 = {v___s1_hits_1[3:1], ((w_378[0]) & (w_380[47:32] == v___s1_key_r))};
-  wire [3:0] w_387 = v___s1_vmask_r >> 1'b1;
-  wire [47:0] w_389 = v___s1_row_init_live[95:48];
-  wire [3:0] w_395 = {w_385[3:2], ((w_387[0]) & (w_389[47:32] == v___s1_key_r)), w_385[0]};
-  wire [3:0] w_397 = v___s1_vmask_r >> 2'd2;
-  wire [47:0] w_399 = v___s1_row_init_live[143:96];
-  wire [3:0] w_405 = {w_395[3], ((w_397[0]) & (w_399[47:32] == v___s1_key_r)), w_395[1:0]};
-  wire [3:0] w_407 = v___s1_vmask_r >> 2'd3;
-  wire [47:0] w_409 = v___s1_row_init_live[191:144];
-  wire [3:0] w_414 = {((w_407[0]) & (w_409[47:32] == v___s1_key_r)), w_405[2:0]};
-  wire w_415 = w_414[0];
-  wire w_416 = w_414[1];
-  wire w_417 = w_414[2];
-  wire w_418 = w_414[3];
-  wire w_419 = w_415 | w_416;
-  wire w_422 = w_417 | w_418;
-  wire v___s1_found = w_419 | w_422;
-  wire [1:0] v___s1_h_way = {((!w_419) & w_422), (w_419 ? ((!w_415) & w_416) : ((!w_417) & w_418))};
-  wire [3:0] w_430 = ~v___s1_vmask_r;
-  wire w_431 = w_430[0];
-  wire w_432 = w_430[1];
-  wire w_433 = w_430[2];
-  wire w_434 = w_430[3];
-  wire w_435 = w_431 | w_432;
-  wire w_438 = w_433 | w_434;
-  wire v___s1_has_empty = w_435 | w_438;
-  wire [1:0] v___s1_e_way = {((!w_435) & w_438), (w_435 ? ((!w_431) & w_432) : ((!w_433) & w_434))};
-  wire [2:0] w_455 = v___s1_p_1[2:0] >> 4'd0;
-  wire v_dir = w_455[0];
-  wire [2:0] w_470 = v___s1_p_1[2:0] >> (((4'd0 << 1'b1) + 4'd1) + ({{3{1'b0}}, v_dir}));
-  wire v_dir_1 = w_470[0];
-  wire [1:0] v___s1_target = v___s1_found ? v___s1_h_way : (v___s1_has_empty ? v___s1_e_way : ((((2'd0 << 1'b1) | ({{1{1'b0}}, v_dir})) << 1'b1) | ({{1{1'b0}}, v_dir_1})));
-  wire [47:0] w_485 = {v___s1_key_r, v___s1_val_r};
-  wire [191:0] w_502 = {((v___s1_target == 2'd3) ? w_485 : v___s1_row_init_live[191:144]), ((v___s1_target == 2'd2) ? w_485 : v___s1_row_init_live[143:96]), ((v___s1_target == 2'd1) ? w_485 : v___s1_row_init_live[95:48]), ((v___s1_target == 2'd0) ? w_485 : v___s1_row_init_live[47:0])};
-  wire [1:0] w_511 = v___s1_target >> 1'b1;
-  wire v_b_2 = w_511[0];
-  wire [2:0] v_mask_2 = ({{2{1'b0}}, 1'b1}) << 4'd0;
-  wire [2:0] w_523 = v_b_2 ? {(v___s1_p_1[2:0] & (~v_mask_2))} : {(v___s1_p_1[2:0] | v_mask_2)};
-  wire [1:0] w_536 = v___s1_target >> 1'b0;
-  wire v_b_3 = w_536[0];
-  wire [2:0] v_mask_3 = ({{2{1'b0}}, 1'b1}) << (((4'd0 << 1'b1) + 4'd1) + ({{3{1'b0}}, v_b_2}));
-  wire [2:0] w_548 = v_b_3 ? {(w_523[2:0] & (~v_mask_3))} : {(w_523[2:0] | v_mask_3)};
+  wire [3:0] w_337 = 4'd0;
+  wire [3:0] w_339 = v___s1_vmask_r >> 1'b0;
+  wire [47:0] w_341 = v___s1_row_init_live[47:0];
+  wire [3:0] w_346 = {w_337[3:1], ((w_339[0]) & (w_341[47:32] == v___s1_key_r))};
+  wire [3:0] w_348 = v___s1_vmask_r >> 1'b1;
+  wire [47:0] w_350 = v___s1_row_init_live[95:48];
+  wire [3:0] w_356 = {w_346[3:2], ((w_348[0]) & (w_350[47:32] == v___s1_key_r)), w_346[0]};
+  wire [3:0] w_358 = v___s1_vmask_r >> 2'd2;
+  wire [47:0] w_360 = v___s1_row_init_live[143:96];
+  wire [3:0] w_366 = {w_356[3], ((w_358[0]) & (w_360[47:32] == v___s1_key_r)), w_356[1:0]};
+  wire [3:0] w_368 = v___s1_vmask_r >> 2'd3;
+  wire [47:0] w_370 = v___s1_row_init_live[191:144];
+  wire [3:0] w_375 = {((w_368[0]) & (w_370[47:32] == v___s1_key_r)), w_366[2:0]};
+  wire w_376 = w_375[0];
+  wire w_377 = w_375[1];
+  wire w_378 = w_375[2];
+  wire w_379 = w_375[3];
+  wire w_380 = w_376 | w_377;
+  wire w_383 = w_378 | w_379;
+  wire v___s1_found = w_380 | w_383;
+  wire [1:0] v___s1_h_way = {((!w_380) & w_383), (w_380 ? ((!w_376) & w_377) : ((!w_378) & w_379))};
+  wire [3:0] w_391 = ~v___s1_vmask_r;
+  wire w_392 = w_391[0];
+  wire w_393 = w_391[1];
+  wire w_394 = w_391[2];
+  wire w_395 = w_391[3];
+  wire w_396 = w_392 | w_393;
+  wire w_399 = w_394 | w_395;
+  wire v___s1_has_empty = w_396 | w_399;
+  wire [1:0] v___s1_e_way = {((!w_396) & w_399), (w_396 ? ((!w_392) & w_393) : ((!w_394) & w_395))};
+  wire [2:0] w_413 = v___s1_p_1[2:0] >> 4'd0;
+  wire v_dir = w_413[0];
+  wire [2:0] w_426 = v___s1_p_1[2:0] >> (((4'd0 << 1'b1) + 4'd1) + ({{3{1'b0}}, v_dir}));
+  wire v__local0_dir = w_426[0];
+  wire [1:0] v___s1_target = v___s1_found ? v___s1_h_way : (v___s1_has_empty ? v___s1_e_way : ((((2'd0 << 1'b1) | ({{1{1'b0}}, v_dir})) << 1'b1) | ({{1{1'b0}}, v__local0_dir})));
+  wire [47:0] w_440 = {v___s1_key_r, v___s1_val_r};
+  wire [191:0] w_457 = {((v___s1_target == 2'd3) ? w_440 : v___s1_row_init_live[191:144]), ((v___s1_target == 2'd2) ? w_440 : v___s1_row_init_live[143:96]), ((v___s1_target == 2'd1) ? w_440 : v___s1_row_init_live[95:48]), ((v___s1_target == 2'd0) ? w_440 : v___s1_row_init_live[47:0])};
+  wire [1:0] w_460 = v___s1_target >> 1'b1;
+  wire v_b_1 = w_460[0];
+  wire [2:0] v_mask_1 = ({{2{1'b0}}, 1'b1}) << 4'd0;
+  wire [2:0] w_472 = v_b_1 ? {(v___s1_p_1[2:0] & (~v_mask_1))} : {(v___s1_p_1[2:0] | v_mask_1)};
+  wire [1:0] w_480 = v___s1_target >> 1'b0;
+  wire v__local1_b_1 = w_480[0];
+  wire [2:0] v__local2_mask_1 = ({{2{1'b0}}, 1'b1}) << (((4'd0 << 1'b1) + 4'd1) + ({{3{1'b0}}, v_b_1}));
+  wire [2:0] w_492 = v__local1_b_1 ? {(w_472[2:0] & (~v__local2_mask_1))} : {(w_472[2:0] | v__local2_mask_1)};
   wire [19:0] v_padded_2 = {{4{1'b0}}, v___s2_key_r};
-  wire [19:0] w_587 = v_padded_2 >> 1'b0;
-  wire [19:0] w_593 = v_padded_2 >> 3'd4;
-  wire [19:0] w_599 = v_padded_2 >> 4'd8;
-  wire [19:0] w_605 = v_padded_2 >> 4'hC;
-  wire [3:0] v___s2_s = (((4'd0 ^ (w_587[3:0])) ^ (w_593[3:0])) ^ (w_599[3:0])) ^ (w_605[3:0]);
+  wire [19:0] w_524 = v_padded_2 >> 1'b0;
+  wire [19:0] w_528 = v_padded_2 >> 3'd4;
+  wire [19:0] w_532 = v_padded_2 >> 4'd8;
+  wire [19:0] w_536 = v_padded_2 >> 4'hC;
+  wire [3:0] v___s2_s = (((4'd0 ^ (w_524[3:0])) ^ (w_528[3:0])) ^ (w_532[3:0])) ^ (w_536[3:0]);
   wire [3:0] v___s2_vmask = v_cache__valid[v___s2_s];
   wire v_branch_s14 = v___s2_vmask == 4'd0;
-  wire [191:0] w_618 = v_cache__entries_q;
-  wire [191:0] v___s2_row_live = v_rd_valid_s19 ? w_618 : v___s2_row_r;
-  wire [3:0] v___s2_hits_1 = 4'd0;
-  wire [3:0] w_626 = v___s2_vmask_r >> 1'b0;
-  wire [47:0] w_628 = v___s2_row_live[47:0];
-  wire [3:0] w_633 = {v___s2_hits_1[3:1], ((w_626[0]) & (w_628[47:32] == v___s2_key_r))};
-  wire [3:0] w_635 = v___s2_vmask_r >> 1'b1;
-  wire [47:0] w_637 = v___s2_row_live[95:48];
-  wire [3:0] w_643 = {w_633[3:2], ((w_635[0]) & (w_637[47:32] == v___s2_key_r)), w_633[0]};
-  wire [3:0] w_645 = v___s2_vmask_r >> 2'd2;
-  wire [47:0] w_647 = v___s2_row_live[143:96];
-  wire [3:0] w_653 = {w_643[3], ((w_645[0]) & (w_647[47:32] == v___s2_key_r)), w_643[1:0]};
-  wire [3:0] w_655 = v___s2_vmask_r >> 2'd3;
-  wire [47:0] w_657 = v___s2_row_live[191:144];
-  wire [3:0] w_662 = {((w_655[0]) & (w_657[47:32] == v___s2_key_r)), w_653[2:0]};
-  wire w_663 = w_662[0];
-  wire w_664 = w_662[1];
-  wire w_665 = w_662[2];
-  wire w_666 = w_662[3];
-  wire w_667 = w_663 | w_664;
-  wire w_670 = w_665 | w_666;
-  wire v___s2_found = w_667 | w_670;
-  wire [1:0] v___s2_h_way = {((!w_667) & w_670), (w_667 ? ((!w_663) & w_664) : ((!w_665) & w_666))};
+  wire [191:0] w_549 = v_cache__entries_q;
+  wire [191:0] v___s2_row_live = v_rd_valid_s19 ? w_549 : v___s2_row_r;
+  wire [3:0] w_555 = 4'd0;
+  wire [3:0] w_557 = v___s2_vmask_r >> 1'b0;
+  wire [47:0] w_559 = v___s2_row_live[47:0];
+  wire [3:0] w_564 = {w_555[3:1], ((w_557[0]) & (w_559[47:32] == v___s2_key_r))};
+  wire [3:0] w_566 = v___s2_vmask_r >> 1'b1;
+  wire [47:0] w_568 = v___s2_row_live[95:48];
+  wire [3:0] w_574 = {w_564[3:2], ((w_566[0]) & (w_568[47:32] == v___s2_key_r)), w_564[0]};
+  wire [3:0] w_576 = v___s2_vmask_r >> 2'd2;
+  wire [47:0] w_578 = v___s2_row_live[143:96];
+  wire [3:0] w_584 = {w_574[3], ((w_576[0]) & (w_578[47:32] == v___s2_key_r)), w_574[1:0]};
+  wire [3:0] w_586 = v___s2_vmask_r >> 2'd3;
+  wire [47:0] w_588 = v___s2_row_live[191:144];
+  wire [3:0] w_593 = {((w_586[0]) & (w_588[47:32] == v___s2_key_r)), w_584[2:0]};
+  wire w_594 = w_593[0];
+  wire w_595 = w_593[1];
+  wire w_596 = w_593[2];
+  wire w_597 = w_593[3];
+  wire w_598 = w_594 | w_595;
+  wire w_601 = w_596 | w_597;
+  wire v___s2_found = w_598 | w_601;
+  wire [1:0] v___s2_h_way = {((!w_598) & w_601), (w_598 ? ((!w_594) & w_595) : ((!w_596) & w_597))};
   wire v_branch_s20 = !v___s2_found;
   wire v_rsp_take = ((((v_fire_s5 | v_fire_s6) | v_fire_s12) | v_fire_s17) | v_fire_s18) | v_fire_s23;
-  wire [33:0] w_725 = v_in_s23 ? 34'h200000000 : (v_in_s18 ? 34'h100000000 : (v_in_s17 ? 34'h200000000 : (v_in_s12 ? 34'h200000000 : (v_in_s6 ? 34'h100000000 : {2'd0, v_v_r}))));
-  reg [4:0] w_795;
-  reg [4:0] w_809;
-  wire w_890 = (v_in_s7 | v_in_s11) | v_in_s19;
-  wire [3:0] w_891 = v_in_s19 ? v___s2_s_r : (v_in_s11 ? v___s1_s : v___s0_s_r);
+  wire [33:0] w_656 = v_in_s23 ? 34'h200000000 : (v_in_s18 ? 34'h100000000 : (v_in_s17 ? 34'h200000000 : (v_in_s12 ? 34'h200000000 : (v_in_s6 ? 34'h100000000 : {2'd0, v_v_r}))));
+  reg [4:0] w_726;
+  reg [4:0] w_740;
+  wire w_821 = (v_in_s7 | v_in_s11) | v_in_s19;
+  wire [3:0] w_822 = v_in_s19 ? v___s2_s_r : (v_in_s11 ? v___s1_s : v___s0_s_r);
 
   always @* begin
     case (v_sel_s4)
-      1'b1: w_795 = 5'd5;
-      default: w_795 = 5'd6;
+      1'b1: w_726 = 5'd5;
+      default: w_726 = 5'd6;
     endcase
   end
 
   always @* begin
     case (v_sel_s0)
-      2'd0: w_809 = 5'd1;
-      2'd1: w_809 = 5'hB;
-      2'd2: w_809 = 5'hD;
-      default: w_809 = 5'h17;
+      2'd0: w_740 = 5'd1;
+      2'd1: w_740 = 5'hB;
+      2'd2: w_740 = 5'hD;
+      default: w_740 = 5'h17;
     endcase
   end
 
@@ -346,48 +347,48 @@ module SetAssocServer__u16__u32__16__4 (
       v___s0_hits <= 4'd0;
       v___s0_vals <= 128'd0;
       v___s0_p <= 3'd0;
-      v___s1_row <= 192'd0;
-      v___s1_p <= 3'd0;
       v___s1_hits <= 4'd0;
+      v___s1_p <= 3'd0;
+      v___s1_row <= 192'd0;
       v___s2_ret <= 1'b0;
       v___s2_hits <= 4'd0;
     end else begin
-      v_state <= ((((((((((((((((((((((((v_fire_s0 | v_in_s1) | v_in_s2) | v_in_s3) | v_in_s4) | v_fire_s5) | v_fire_s6) | v_in_s7) | v_in_s8) | v_in_s9) | v_in_s10) | v_in_s11) | v_fire_s12) | v_in_s13) | v_in_s14) | v_in_s15) | v_in_s16) | v_fire_s17) | v_fire_s18) | v_in_s19) | v_in_s20) | v_in_s21) | v_in_s22) | v_fire_s23) ? (v_fire_s0 ? w_809 : (v_in_s1 ? 5'd2 : (v_in_s2 ? (v_branch_s2 ? 5'd3 : 5'd7) : (v_in_s3 ? 5'd4 : (v_in_s4 ? w_795 : (v_fire_s5 ? 5'd0 : (v_fire_s6 ? 5'd0 : (v_in_s7 ? 5'd8 : (v_in_s8 ? (v_branch_s8 ? 5'd9 : 5'hA) : (v_in_s9 ? 5'd4 : (v_in_s10 ? 5'd4 : (v_in_s11 ? 5'hC : (v_fire_s12 ? 5'd0 : (v_in_s13 ? 5'hE : (v_in_s14 ? (v_branch_s14 ? 5'hF : 5'h13) : (v_in_s15 ? 5'h10 : (v_in_s16 ? (v___s2_ret ? 5'h11 : 5'h12) : (v_fire_s17 ? 5'd0 : (v_fire_s18 ? 5'd0 : (v_in_s19 ? 5'h14 : (v_in_s20 ? (v_branch_s20 ? 5'h15 : 5'h16) : (v_in_s21 ? 5'h10 : (v_in_s22 ? 5'h10 : (v_fire_s23 ? 5'd0 : 5'd0)))))))))))))))))))))))) : v_state);
+      v_state <= ((((((((((((((((((((((((v_fire_s0 | v_in_s1) | v_in_s2) | v_in_s3) | v_in_s4) | v_fire_s5) | v_fire_s6) | v_in_s7) | v_in_s8) | v_in_s9) | v_in_s10) | v_in_s11) | v_fire_s12) | v_in_s13) | v_in_s14) | v_in_s15) | v_in_s16) | v_fire_s17) | v_fire_s18) | v_in_s19) | v_in_s20) | v_in_s21) | v_in_s22) | v_fire_s23) ? (v_fire_s0 ? w_740 : (v_in_s1 ? 5'd2 : (v_in_s2 ? (v_branch_s2 ? 5'd3 : 5'd7) : (v_in_s3 ? 5'd4 : (v_in_s4 ? w_726 : (v_fire_s5 ? 5'd0 : (v_fire_s6 ? 5'd0 : (v_in_s7 ? 5'd8 : (v_in_s8 ? (v_branch_s8 ? 5'd9 : 5'hA) : (v_in_s9 ? 5'd4 : (v_in_s10 ? 5'd4 : (v_in_s11 ? 5'hC : (v_fire_s12 ? 5'd0 : (v_in_s13 ? 5'hE : (v_in_s14 ? (v_branch_s14 ? 5'hF : 5'h13) : (v_in_s15 ? 5'h10 : (v_in_s16 ? (v___s2_ret ? 5'h11 : 5'h12) : (v_fire_s17 ? 5'd0 : (v_fire_s18 ? 5'd0 : (v_in_s19 ? 5'h14 : (v_in_s20 ? (v_branch_s20 ? 5'h15 : 5'h16) : (v_in_s21 ? 5'h10 : (v_in_s22 ? 5'h10 : (v_fire_s23 ? 5'd0 : 5'd0)))))))))))))))))))))))) : v_state);
       v_req_rsalt_q <= (v_fire_s0 ? (v_req_rsalt_q ^ (v_req_ridx ? 2'd2 : 2'd1)) : v_req_rsalt_q);
-      v_rsp_e0 <= ((v_rsp_take & (!v_rsp_widx)) ? w_725 : v_rsp_e0);
-      v_rsp_e1 <= ((v_rsp_take & v_rsp_widx) ? w_725 : v_rsp_e1);
+      v_rsp_e0 <= ((v_rsp_take & (!v_rsp_widx)) ? w_656 : v_rsp_e0);
+      v_rsp_e1 <= ((v_rsp_take & v_rsp_widx) ? w_656 : v_rsp_e1);
       v_rsp_wsalt_q <= (v_rsp_take ? (v_rsp_wsalt_q ^ (v_rsp_widx ? 2'd2 : 2'd1)) : v_rsp_wsalt_q);
       v_rd_valid_s7 <= v_in_s7;
       v_rd_valid_s11 <= v_in_s11;
       v_rd_valid_s19 <= v_in_s19;
       v__local0_k_r <= (v_fire_s0 ? v__local0_k : v__local0_k_r);
-      v_e_r <= (v_fire_s0 ? v_req_item[47:0] : v_e_r);
+      v_e_r <= (v_fire_s0 ? v_e : v_e_r);
       v_k_r <= (v_fire_s0 ? v_k : v_k_r);
       v___s0_key_r <= (v_in_s1 ? v_k_r : v___s0_key_r);
       v___s0_s_r <= (v_in_s2 ? v___s0_s : v___s0_s_r);
       v___s0_vmask_r <= (v_in_s2 ? v___s0_vmask : v___s0_vmask_r);
       v_v_r <= (v_in_s4 ? v_v : v_v_r);
-      v___s0_row_r <= (v_rd_valid_s7 ? w_149 : v___s0_row_r);
+      v___s0_row_r <= (v_rd_valid_s7 ? w_134 : v___s0_row_r);
       v___s0_way_r <= (v_in_s8 ? v___s0_way : v___s0_way_r);
       v___s1_key_r <= (v_in_s11 ? v___s1_key : v___s1_key_r);
-      v___s1_row_init_r <= (v_rd_valid_s11 ? w_365 : v___s1_row_init_r);
+      v___s1_row_init_r <= (v_rd_valid_s11 ? w_326 : v___s1_row_init_r);
       v___s1_s_r <= (v_in_s11 ? v___s1_s : v___s1_s_r);
       v___s1_val_r <= (v_in_s11 ? v___s1_val : v___s1_val_r);
       v___s1_vmask_r <= (v_in_s11 ? v___s1_vmask : v___s1_vmask_r);
       v___s2_key_r <= (v_in_s13 ? v__local0_k_r : v___s2_key_r);
       v___s2_s_r <= (v_in_s14 ? v___s2_s : v___s2_s_r);
       v___s2_vmask_r <= (v_in_s14 ? v___s2_vmask : v___s2_vmask_r);
-      v___s2_row_r <= (v_rd_valid_s19 ? w_618 : v___s2_row_r);
+      v___s2_row_r <= (v_rd_valid_s19 ? w_549 : v___s2_row_r);
       v___s2_h_way_r <= (v_in_s20 ? v___s2_h_way : v___s2_h_way_r);
       v___s0_ret <= (v_in_s10 ? 33'd0 : (v_in_s9 ? {1'b1, (((v___s0_hits[0] ? v___s0_vals[31:0] : 32'd0) | (v___s0_hits[1] ? v___s0_vals[63:32] : 32'd0)) | ((v___s0_hits[2] ? v___s0_vals[95:64] : 32'd0) | (v___s0_hits[3] ? v___s0_vals[127:96] : 32'd0)))} : (v_in_s3 ? 33'd0 : (v_in_s1 ? 33'd0 : v___s0_ret))));
-      v___s0_hits <= (v_in_s8 ? w_208 : v___s0_hits);
-      v___s0_vals <= (v_in_s8 ? {w_209[31:0], w_199[95:0]} : v___s0_vals);
-      v___s0_p <= (v_in_s9 ? w_279 : v___s0_p);
-      v___s1_row <= (v_fire_s12 ? w_502 : v___s1_row);
-      v___s1_p <= (v_fire_s12 ? w_548 : v___s1_p);
-      v___s1_hits <= (v_fire_s12 ? w_414 : v___s1_hits);
+      v___s0_hits <= (v_in_s8 ? w_193 : v___s0_hits);
+      v___s0_vals <= (v_in_s8 ? {w_194[31:0], w_184[95:0]} : v___s0_vals);
+      v___s0_p <= (v_in_s9 ? w_253 : v___s0_p);
+      v___s1_hits <= (v_fire_s12 ? w_375 : v___s1_hits);
+      v___s1_p <= (v_fire_s12 ? w_492 : v___s1_p);
+      v___s1_row <= (v_fire_s12 ? w_457 : v___s1_row);
       v___s2_ret <= (v_in_s22 ? 1'b1 : (v_in_s21 ? 1'b0 : (v_in_s15 ? 1'b0 : (v_in_s13 ? 1'b0 : v___s2_ret))));
-      v___s2_hits <= (v_in_s20 ? w_662 : v___s2_hits);
+      v___s2_hits <= (v_in_s20 ? w_593 : v___s2_hits);
     end
   end
 
@@ -403,9 +404,9 @@ module SetAssocServer__u16__u32__16__4 (
   // v_cache__entries [0:15] -- block RAM: one sync write port, sync reads
   always @(posedge clk) begin
     if (v_fire_s12) begin
-      v_cache__entries[v___s1_s_r] <= w_502;
+      v_cache__entries[v___s1_s_r] <= w_457;
     end
-    if (w_890) v_cache__entries_q <= v_cache__entries[w_891];
+    if (w_821) v_cache__entries_q <= v_cache__entries[w_822];
   end
 
   // v_cache__plru [0:15] -- distributed RAM: one sync write port, async reads
@@ -413,7 +414,7 @@ module SetAssocServer__u16__u32__16__4 (
     if (!rst_n) begin
       for (v_cache__plru_ix = 0; v_cache__plru_ix < 16; v_cache__plru_ix = v_cache__plru_ix + 1) v_cache__plru[v_cache__plru_ix] <= 3'd0;
     end else if ((v_in_s9 | v_fire_s12)) begin
-      v_cache__plru[(v_fire_s12 ? v___s1_s_r : (v_in_s9 ? v___s0_s_r : 4'd0))] <= (v_fire_s12 ? w_548 : (v_in_s9 ? w_279 : 3'd0));
+      v_cache__plru[(v_fire_s12 ? v___s1_s_r : (v_in_s9 ? v___s0_s_r : 4'd0))] <= (v_fire_s12 ? w_492 : (v_in_s9 ? w_253 : 3'd0));
     end
   end
 

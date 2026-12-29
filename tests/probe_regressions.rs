@@ -153,7 +153,7 @@ fn an_inner_initializer_reads_the_outer_binding_and_reset_restarts_scopes() {
     let src = "process p (o: buffer out u8)\n  var n: u8 = 8'd10\n  loop\n    loop\n      var n: u8 = n + 8'd1\n      @send(o, n)\n      break\n    @send(o, n)\n    break\n";
     let mut c = Circuit::new(src, "p");
     assert_eq!(c.collect(100, 8), [11, 10]);
-    c.regs = c.m.regs.iter().map(|r| r.reset).collect();
+    c.regs = c.m.regs.iter().map(|r| r.reset.to_u128_lossy()).collect();
     c.inputs.clear();
     assert_eq!(c.collect(100, 8), [11, 10]);
 }

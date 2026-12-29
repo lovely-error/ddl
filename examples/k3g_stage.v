@@ -30,19 +30,19 @@ module k3g_stage_core (
   wire v_iops_empty_1 = iops_wsalt == v_iops_rsalt_q;
   wire v_iops_present = !v_iops_empty_1;
   wire [48:0] v_out = {v_iops_item[31:29], v_iops_item[28:26], v_iops_item[25:21], v_iops_item[20:16], {16'd0, v_iops_item[15:0]}, 1'b0};
-  wire [2:0] w_36 = v_iops_item[28:26];
-  reg [48:0] w_43;
+  wire [2:0] w_34 = v_iops_item[28:26];
+  reg [48:0] w_41;
   wire v_taken = v_uops_room & v_iops_present;
-  wire w_45 = v_iops_present & v_taken;
-  wire v_consumed = v_iops_xfer & w_45;
-  wire v_iops_take = v_iops_xfer & w_45;
+  wire w_43 = v_iops_present & v_taken;
+  wire v_consumed = v_iops_xfer & w_43;
+  wire v_iops_take = v_iops_xfer & w_43;
   wire v_uops_push = v_uops_room & v_iops_present;
   wire v_uops_widx = v_uops_wsalt_q[0] ^ v_uops_wsalt_q[1];
 
   always @* begin
-    case (w_36)
-      3'd3, 3'd4: w_43 = {v_out[48:1], 1'b1};
-      default: w_43 = {v_out[48:1], 1'b0};
+    case (w_34)
+      3'd3, 3'd4: w_41 = {v_out[48:1], 1'b1};
+      default: w_41 = {v_out[48:1], 1'b0};
     endcase
   end
 
@@ -58,8 +58,8 @@ module k3g_stage_core (
       v_uops_wsalt_q <= 2'd0;
     end else begin
       v_iops_rsalt_q <= (v_iops_take ? (v_iops_rsalt_q ^ (v_iops_ridx ? 2'd2 : 2'd1)) : v_iops_rsalt_q);
-      v_uops_e0 <= ((v_uops_push & (!v_uops_widx)) ? w_43 : v_uops_e0);
-      v_uops_e1 <= ((v_uops_push & v_uops_widx) ? w_43 : v_uops_e1);
+      v_uops_e0 <= ((v_uops_push & (!v_uops_widx)) ? w_41 : v_uops_e0);
+      v_uops_e1 <= ((v_uops_push & v_uops_widx) ? w_41 : v_uops_e1);
       v_uops_wsalt_q <= (v_uops_push ? (v_uops_wsalt_q ^ (v_uops_widx ? 2'd2 : 2'd1)) : v_uops_wsalt_q);
     end
   end

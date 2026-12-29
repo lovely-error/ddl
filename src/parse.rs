@@ -440,11 +440,6 @@ pub enum BuiltinOp {
     Select,
     /// `@cast(x)`: reinterpret the bits as the type the context expects.
     Cast,
-    /// Compiler-internal placeholder initializer for synthetic method-return
-    /// slots (`__sN_ret`) created during state-method flattening; never parsed
-    /// from DDL source, so user `@zeroed()` can reject enums without blocking
-    /// `state` methods that return `Option<T>` or an enum via early `return`.
-    UninitReturn,
     // Unary arithmetic.
     Neg,
     // Width and signedness casts: @zext(x, N), @sext(x, N), @trunc(x, N),

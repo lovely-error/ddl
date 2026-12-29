@@ -7,10 +7,14 @@
 #![feature(decl_macro)]
 #![feature(str_from_raw_parts)]
 
+pub mod bitval;
+pub mod const_eval;
 pub mod diag;
 pub mod dot;
 pub mod driver;
 pub mod fmt;
+pub mod hir;
+pub mod hir_state;
 
 #[allow(unsafe_op_in_unsafe_fn)]
 pub mod lex;
@@ -26,12 +30,12 @@ pub mod ir_fsm;
 pub mod ir_graph;
 pub mod ir_match;
 pub mod ir_pipe;
-mod ir_scope;
-pub mod ir_state;
-pub mod mono;
+pub mod sema;
+mod sema_kinds;
 pub mod source;
-pub mod symbols;
 pub mod ty;
+pub mod typeck;
+mod typeck_expr;
 pub mod verilog;
 
 #[cfg(test)]

@@ -36,7 +36,6 @@
 use crate::diag::{DiagSink, SourceMap};
 use crate::ir::{BinOp, Lowerer, Module, Op, PortDir, Reg, SALT, UnOp, ValueId};
 use crate::ir_comb::{out_side, push_out};
-use crate::symbols::Symbols;
 use crate::ty::Ty;
 
 /// Which way an adapter faces, and who computes the enable.
@@ -144,7 +143,6 @@ pub fn module_name(kind: Adapt, ty: &Ty) -> String {
 /// Builds one adapter module.
 pub fn build(
     map: &SourceMap,
-    syms: &Symbols,
     kind: Adapt,
     ty: &Ty,
     sink: &mut DiagSink,
@@ -153,8 +151,7 @@ pub fn build(
     // is shared by the whole compilation, so `has_errors` would make every
     // declaration after the first bad one return `None` without a reason.
     let errors_before = sink.error_mark();
-    let bodies = std::collections::HashMap::new();
-    let mut low = Lowerer::new(map, syms, &bodies);
+    let mut low = Lowerer::new(map, &[]);
     let mut env = crate::ir::Env::new();
     low.declare_clock(&mut env);
 
@@ -270,7 +267,10 @@ pub fn build(
     debug_assert_eq!(regs.len(), slots, "every reserved slot has a next value");
     let regs: Vec<Reg> = regs
         .into_iter()
-        .map(|(_, name, ty, next)| Reg { name, ty, reset: 0, next })
+        .map(|(_, name, ty, next)| {
+            let reset = crate::bitval::BitVal::zero(ty.bit_width());
+            Reg { name, ty, reset, next }
+        })
         .collect();
 
     let (values, ports) = low.take_values();

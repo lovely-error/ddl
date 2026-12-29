@@ -9,7 +9,7 @@ import "std/stack.ddl"
 
 state BitmapFreeList<`N>
     @static_assert(`N >= 1 && `N <= 64, "BitmapFreeList N must be in 1..=64")
-    used: BitSet<`N> = @zeroed()
+    used: BitSet<`N> = BitSet::<`N>::empty()
 
 impl BitmapFreeList<`N>
     const CAPACITY = `N

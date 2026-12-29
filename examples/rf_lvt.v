@@ -43,14 +43,14 @@ module rf_lvt_core (
   wire v_shift3 = !v_resp_full;
   wire v_req_ridx = v_req_rsalt_q[0] ^ v_req_rsalt_q[1];
   wire [95:0] v_req_item = v_req_ridx ? req_data[191:96] : req_data[95:0];
-  wire [7:0] w_18 = v_req_item[95:88];
-  wire [31:0] w_19 = v_req_item[87:56];
-  wire [7:0] w_21 = v_req_item[55:48];
-  wire [31:0] w_22 = v_req_item[47:16];
+  wire [31:0] w_18 = v_req_item[87:56];
+  wire [7:0] w_19 = v_req_item[95:88];
+  wire [31:0] w_21 = v_req_item[47:16];
+  wire [7:0] w_22 = v_req_item[55:48];
   wire [7:0] w_24 = v_req_item[15:8];
-  wire w_26 = w_24 == w_21;
+  wire w_26 = w_24 == w_22;
   wire [7:0] w_29 = v_req_item[7:0];
-  wire w_31 = w_29 == w_21;
+  wire w_31 = w_29 == w_22;
   wire [31:0] w_37 = v_vals_fwd0_s1 ? v_vals_wdata0_s1 : v_vals_q0;
   wire [31:0] w_41 = v_vals_fwd1_s1 ? v_vals_wdata1_s1 : v_vals_q1;
   wire [31:0] v_sum = w_37 + w_41;
@@ -100,10 +100,10 @@ module rf_lvt_core (
       v_resp_e0 <= ((v_push & (!v_resp_widx)) ? w_51 : v_resp_e0);
       v_resp_e1 <= ((v_push & v_resp_widx) ? w_51 : v_resp_e1);
       v_resp_wsalt_q <= (v_push ? (v_resp_wsalt_q ^ (v_resp_widx ? 2'd2 : 2'd1)) : v_resp_wsalt_q);
-      v_vals_fwd0_s1 <= (v_shift0 ? ((w_24 == w_18) | w_26) : v_vals_fwd0_s1);
-      v_vals_wdata0_s1 <= (v_shift0 ? (w_26 ? w_22 : w_19) : v_vals_wdata0_s1);
-      v_vals_fwd1_s1 <= (v_shift0 ? ((w_29 == w_18) | w_31) : v_vals_fwd1_s1);
-      v_vals_wdata1_s1 <= (v_shift0 ? (w_31 ? w_22 : w_19) : v_vals_wdata1_s1);
+      v_vals_fwd0_s1 <= (v_shift0 ? ((w_24 == w_19) | w_26) : v_vals_fwd0_s1);
+      v_vals_wdata0_s1 <= (v_shift0 ? (w_26 ? w_21 : w_18) : v_vals_wdata0_s1);
+      v_vals_fwd1_s1 <= (v_shift0 ? ((w_29 == w_19) | w_31) : v_vals_fwd1_s1);
+      v_vals_wdata1_s1 <= (v_shift0 ? (w_31 ? w_21 : w_18) : v_vals_wdata1_s1);
       v_sum_s2 <= (v_shift1 ? v_sum : v_sum_s2);
       v_x_s2 <= (v_shift1 ? w_37 : v_x_s2);
       v_y_s2 <= (v_shift1 ? w_41 : v_y_s2);
@@ -116,8 +116,8 @@ module rf_lvt_core (
 
   // v_vals [0:255] -- block RAM: 2 sync write ports, sync reads
   always @(posedge clk) begin
-    if (w_64) v_vals[w_18] <= w_19;
-    if (w_64) v_vals[w_21] <= w_22;
+    if (w_64) v_vals[w_19] <= w_18;
+    if (w_64) v_vals[w_22] <= w_21;
     if (v_vals_re0) v_vals_q0 <= v_vals[w_24];
     if (v_vals_re1) v_vals_q1 <= v_vals[w_29];
   end

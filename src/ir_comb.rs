@@ -20,7 +20,6 @@
 
 use crate::diag::{DiagSink, SourceMap};
 use crate::ir::{BinOp, Lowerer, Module, Op, Reg, SALT, UnOp, ValueId};
-use crate::symbols::Symbols;
 use crate::ty::Ty;
 
 /// Which combinator a graph asked for.
@@ -100,7 +99,7 @@ pub(crate) fn any_of(low: &mut Lowerer, conds: &[ValueId]) -> ValueId {
             Some(prev) => low.emit(Ty::BOOL, Op::Bin { op: BinOp::Or, lhs: prev, rhs: *c }),
         });
     }
-    acc.unwrap_or_else(|| low.emit(Ty::BOOL, Op::Const(0)))
+    acc.unwrap_or_else(|| low.emit_const(Ty::BOOL, 0))
 }
 
 /// ANDs a list; true when empty.
@@ -112,7 +111,7 @@ pub(crate) fn all_of(low: &mut Lowerer, conds: &[ValueId]) -> ValueId {
             Some(prev) => low.emit(Ty::BOOL, Op::Bin { op: BinOp::And, lhs: prev, rhs: *c }),
         });
     }
-    acc.unwrap_or_else(|| low.emit(Ty::BOOL, Op::Const(1)))
+    acc.unwrap_or_else(|| low.emit_const(Ty::BOOL, 1))
 }
 
 /// The producer half of one output pipe: two entries and a `wsalt`.
@@ -177,7 +176,6 @@ pub(crate) fn push_out(
 /// Builds one combinator module.
 pub fn build(
     map: &SourceMap,
-    syms: &Symbols,
     kind: Comb,
     fan: usize,
     ty: &Ty,
@@ -187,8 +185,7 @@ pub fn build(
     // is shared by the whole compilation, so `has_errors` would make every
     // declaration after the first bad one return `None` without a reason.
     let errors_before = sink.error_mark();
-    let bodies = std::collections::HashMap::new();
-    let mut low = Lowerer::new(map, syms, &bodies);
+    let mut low = Lowerer::new(map, &[]);
 
     let mut env = crate::ir::Env::new();
     low.declare_clock(&mut env);
@@ -306,12 +303,12 @@ pub fn build(
                     // negation of a constant instead would put `(!1'b0)` in
                     // the middle of the arbiter for a reader to decode.
                     let clear = if ahead.is_empty() {
-                        low.emit(Ty::BOOL, Op::Const(1))
+                        low.emit_const(Ty::BOOL, 1)
                     } else {
                         let blocked = any_of(&mut low, &ahead);
                         low.emit(Ty::BOOL, Op::Un { op: UnOp::LogNot, arg: blocked })
                     };
-                    let is_start = low.emit(turn_ty.clone(), Op::Const(s as u128));
+                    let is_start = low.emit_const(turn_ty.clone(), s as u128);
                     let matches = low.emit_eq(turn, is_start);
                     per_start.push(low.emit(
                         Ty::BOOL,
@@ -352,7 +349,7 @@ pub fn build(
             // Whoever went this time goes last next time.
             let mut turn_next = turn;
             for (k, grant) in grants.iter().enumerate() {
-                let after = low.emit(turn_ty.clone(), Op::Const(((k + 1) % fan) as u128));
+                let after = low.emit_const(turn_ty.clone(), ((k + 1) % fan) as u128);
                 let took = low.emit(Ty::BOOL, Op::Bin { op: BinOp::And, lhs: *grant, rhs: room });
                 turn_next = low.emit(
                     turn_ty.clone(),
@@ -371,7 +368,10 @@ pub fn build(
     debug_assert_eq!(regs.len(), slot, "every reserved slot has a next value");
     let regs: Vec<Reg> = regs
         .into_iter()
-        .map(|(_, name, ty, next)| Reg { name, ty, reset: 0, next })
+        .map(|(_, name, ty, next)| {
+            let reset = crate::bitval::BitVal::zero(ty.bit_width());
+            Reg { name, ty, reset, next }
+        })
         .collect();
 
     let (values, ports) = low.take_values();
