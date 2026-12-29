@@ -76,7 +76,7 @@ fn every_declaration_keyword_is_in_the_grammar() {
     // was added after the grammar would first have been written, which is
     // exactly the drift this test exists for.
     let text = grammar();
-    for kw in ["fun", "process", "sequence", "graph", "struct", "enum"] {
+    for kw in ["fun", "proc", "process", "sequence", "graph", "struct", "state", "enum", "const", "type", "impl"] {
         assert!(text.contains(kw), "the grammar does not highlight `{}`", kw);
     }
 }
@@ -86,7 +86,7 @@ fn every_statement_keyword_is_in_the_grammar() {
     let text = grammar();
     for kw in [
         "let", "var", "if", "then", "else", "match", "loop", "break", "for", "in", "return",
-        "import", "buffer", "port", "out", "inout",
+        "import", "buffer", "port", "out", "inout", "self",
     ] {
         assert!(text.contains(kw), "the grammar does not highlight `{}`", kw);
     }
@@ -116,6 +116,7 @@ fn the_grammar_highlights_the_pieces_of_a_real_example() {
         ("sized literals like 8'd1", "constant.numeric.sized.ddl"),
         ("`uN`/`iN` types", "[iu][0-9]+"),
         ("dotted match patterns", "variable.other.enummember.ddl"),
+        ("backtick generic params", "entity.name.type.parameter.ddl"),
         ("the import path", "keyword.control.import.ddl"),
     ] {
         assert!(text.contains(needle), "the grammar has no rule for {}", what);

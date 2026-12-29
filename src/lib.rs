@@ -27,6 +27,8 @@ pub mod ir_graph;
 pub mod ir_match;
 pub mod ir_pipe;
 mod ir_scope;
+pub mod ir_state;
+pub mod mono;
 pub mod source;
 pub mod symbols;
 pub mod ty;

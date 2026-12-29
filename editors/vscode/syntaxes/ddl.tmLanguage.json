@@ -9,6 +9,7 @@
     { "include": "#stage-cut" },
     { "include": "#memory-impl" },
     { "include": "#builtin" },
+    { "include": "#generic-param" },
     { "include": "#keyword" },
     { "include": "#pipe-qualifier" },
     { "include": "#sized-literal" },
@@ -32,8 +33,8 @@
       }
     },
     "declaration": {
-      "comment": "The six things a file can hold. Naming the declaration as an entity is what makes the outline view useful.",
-      "match": "\\b(fun|process|sequence|graph|extern|struct|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "comment": "Top-level declarations and impl methods. Naming the declaration as an entity is what makes the outline view useful.",
+      "match": "\\b(fun|proc|process|sequence|graph|extern|struct|state|enum|const|type|impl)\\s+([A-Za-z_][A-Za-z0-9_]*)",
       "captures": {
         "1": { "name": "storage.type.ddl" },
         "2": { "name": "entity.name.function.ddl" }
@@ -56,8 +57,13 @@
     },
     "builtin": {
       "comment": "Every `@` name the parser resolves. An unknown one is an error, so highlighting only the real set makes a typo visible before compiling.",
-      "match": "@(try_rcv|try_send|rcv|send|peek|drop|zeroed|zext|sext|trunc|signed|unsigned|rep|slice|cast|assert|fatal|unreachable|map)\\b",
+      "match": "@(try_rcv|try_send|rcv|send|peek|drop|zeroed|zext|sext|trunc|signed|unsigned|rep|slice|cast|assert|fatal|unreachable|map|clog2|bits|width|is_pow2|static_assert|first_one|last_one|onehot_mux|popcount)\\b",
       "name": "support.function.builtin.ddl"
+    },
+    "generic-param": {
+      "comment": "Backtick-prefixed generic parameters (`T, `N, `SETS).",
+      "match": "`[A-Za-z_][A-Za-z0-9_]*\\b",
+      "name": "entity.name.type.parameter.ddl"
     },
     "keyword": {
       "patterns": [
@@ -66,7 +72,7 @@
           "name": "keyword.control.ddl"
         },
         {
-          "match": "\\b(let|var)\\b",
+          "match": "\\b(let|var|const|type|self)\\b",
           "name": "storage.modifier.ddl"
         }
       ]

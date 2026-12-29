@@ -85,6 +85,9 @@ impl Resolver<'_> {
                 }
             }
             PrecResExpr::FieldAccess { base, .. } => self.expr(base, scope),
+            PrecResExpr::Path { base, .. } => self.expr(base, scope),
+            PrecResExpr::Turbofish { base, .. } => self.expr(base, scope),
+            PrecResExpr::DotVariant(_) | PrecResExpr::WidthOf(_) => {}
             PrecResExpr::SubscriptAccess(s) => {
                 self.expr(&mut s.base, scope);
                 self.expr(&mut s.index, scope);
@@ -119,6 +122,10 @@ impl Resolver<'_> {
                             }
                         }
                     }
+                }
+                PrecResInnerStmt::ConstDecl(c) => {
+                    self.expr(&mut c.value, &scope);
+                    self.bind(&mut c.name, &mut scope);
                 }
                 PrecResInnerStmt::AssignStmt(a) => {
                     self.expr(&mut a.lvalue, &scope);

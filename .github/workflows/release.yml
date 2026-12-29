@@ -173,8 +173,9 @@ jobs:
           PKG_NAME="ddl-${TAG}-${{ matrix.target }}"
           mkdir -p "pkg/$PKG_NAME"
 
-          # Copy executable and documentation
+          # Copy executable, standard library, and documentation
           cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "pkg/$PKG_NAME/"
+          [ -d std ] && cp -r std "pkg/$PKG_NAME/"
           cp README.md "pkg/$PKG_NAME/"
           [ -f desc.md ] && cp desc.md "pkg/$PKG_NAME/"
           [ -f LICENSE ] && cp LICENSE "pkg/$PKG_NAME/"

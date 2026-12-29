@@ -1,8 +1,17 @@
 use crate::lex::{
     AlphanumSpan, AssignStmtKind, BasicInfixOp, BindingPattern, InfixExprComponent, InnerStmt,
-    PostfixOp, RawArgDefTuple as RawArgTuple, RawExpr, RawProcessDecl, RawTypeExpr, StrLiteral, ArgTypeQualifier, RawFunctionDecl, RawSequenceDecl, RawSeqInnerStmt, RawStructDecl, RawEnumDecl, RawNum, UnaryOp, RawGraphDecl, RawGraphStmt, VarBindingKind, RawEnumFieldValueKind
+    PostfixOp, RawArgDefTuple as RawArgTuple, RawConstDecl, RawExpr, RawGenericArg, RawProcessDecl,
+    RawStaticAssert, RawTypeAliasDecl, RawTypeExpr, StrLiteral, ArgTypeQualifier, RawFunctionDecl,
+    RawSequenceDecl, RawSeqInnerStmt, RawStructDecl, RawEnumDecl, RawNum, UnaryOp, RawGraphDecl,
+    RawGraphStmt, VarBindingKind, RawEnumFieldValueKind
 };
 
+#[derive(Debug, Clone)]
+pub enum PrecGenericArg {
+    Type(PrecTypeExpr),
+    Const(PrecResExpr),
+    Ident(AlphanumSpan),
+}
 
 #[derive(Debug, Clone)]
 pub enum PrecTypeExpr {
@@ -11,6 +20,10 @@ pub enum PrecTypeExpr {
     /// `#[impl(lutram)] [T; n]`, with the backing store already resolved --
     /// the lexer will not build one for a name that is not a `MemKind`.
     MemArray { elem: Box<PrecTypeExpr>, len: PrecResExpr, kind: crate::ty::MemKind },
+    /// `u<expr>` / `i<expr>` -- computed scalar integer width.
+    IntWidth { signed: bool, width: Box<PrecResExpr> },
+    /// `Option<u32>`, `Cam<`K, `V, `N>`.
+    Generic { name: AlphanumSpan, args: Vec<PrecGenericArg> },
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +47,7 @@ pub struct ExternDecl {
 #[derive(Debug, Clone)]
 pub struct GraphDecl {
     pub name: AlphanumSpan,
+    pub generic_params: Vec<AlphanumSpan>,
     pub args: PrecArgDefTuple,
     pub body: Vec<GraphStmt>,
 }
@@ -55,6 +69,7 @@ pub struct GraphPipe {
 #[derive(Debug, Clone)]
 pub struct GraphInstance {
     pub module: AlphanumSpan,
+    pub generic_args: Vec<PrecGenericArg>,
     pub args: Vec<AlphanumSpan>,
 }
 
@@ -63,47 +78,110 @@ pub struct PrecArgDefTuple {
     pub entries: Vec<PrecArgTupleEntry>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ProcessDecl {
     pub name: AlphanumSpan,
+    pub generic_params: Vec<AlphanumSpan>,
     pub args: PrecArgDefTuple,
     pub body: Vec<PrecResInnerStmt>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FunctionDecl {
     pub name: AlphanumSpan,
+    pub generic_params: Vec<AlphanumSpan>,
     pub args: PrecArgDefTuple,
+    pub return_type: Option<PrecTypeExpr>,
     pub body: Vec<PrecResInnerStmt>,
 }
 
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SequenceDecl {
     pub name: AlphanumSpan,
+    pub generic_params: Vec<AlphanumSpan>,
     pub args: PrecArgDefTuple,
     pub body: Vec<PrecSeqInnerStmt>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct StructDecl {
     pub name: AlphanumSpan,
+    pub generic_params: Vec<AlphanumSpan>,
     pub fields: Vec<StructField>,
+    pub static_asserts: Vec<StaticAssert>,
 }
-#[derive(Debug)]
+
+#[derive(Debug, Clone)]
+pub struct ConstDecl {
+    pub name: AlphanumSpan,
+    pub value: PrecResExpr,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeAliasDecl {
+    pub name: AlphanumSpan,
+    pub generic_params: Vec<AlphanumSpan>,
+    pub target: PrecTypeExpr,
+}
+
+#[derive(Debug, Clone)]
+pub struct StaticAssert {
+    pub anchor: AlphanumSpan,
+    pub cond: PrecResExpr,
+    pub message: Option<StrLiteral>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StateField {
+    pub name: AlphanumSpan,
+    pub field_type: PrecTypeExpr,
+    pub init: Option<PrecResExpr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StateDecl {
+    pub name: AlphanumSpan,
+    pub generic_params: Vec<AlphanumSpan>,
+    pub fields: Vec<StateField>,
+    pub static_asserts: Vec<StaticAssert>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ImplItem {
+    Const(ConstDecl),
+    Fun {
+        receiver: Option<crate::lex::SelfReceiver>,
+        decl: FunctionDecl,
+    },
+    Proc {
+        receiver: Option<crate::lex::SelfReceiver>,
+        decl: FunctionDecl,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ImplDecl {
+    pub keyword: AlphanumSpan,
+    pub target: PrecTypeExpr,
+    pub items: Vec<ImplItem>,
+}
+
+#[derive(Debug, Clone)]
 pub struct StructField {
     pub name: AlphanumSpan,
     pub field_type: PrecTypeExpr
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct EnumDecl {
     pub name: AlphanumSpan,
+    pub generic_params: Vec<AlphanumSpan>,
     /// Explicit tag width from `enum Name: uN`, if written.
     pub tag_type: Option<PrecTypeExpr>,
     pub variants: Vec<EnumVariant>,
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct EnumVariant {
     pub name: AlphanumSpan,
     /// What the line said the variant carries, if it said anything.
@@ -111,7 +189,7 @@ pub struct EnumVariant {
 }
 
 /// The resolved form of `lex::RawEnumFieldValueKind`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum EnumVariantValueKind {
     /// Resolved but not yet folded; const evaluation happens in ty.rs.
     Numeric(PrecResExpr),
@@ -136,7 +214,7 @@ impl EnumVariant {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum PrecSeqInnerStmt {
     SegmentSeparator,
     Stmt(PrecResInnerStmt)
@@ -173,6 +251,20 @@ pub enum PrecResExpr {
     Splice(Vec<PrecResExpr>),
     StmtBlock(StmtBlock),
     Span(Box<Span>),
+    /// `.Variant` (and `.Variant(x)` when wrapped in `Call`).
+    DotVariant(AlphanumSpan),
+    /// `Enum::Variant` (and `Enum::Variant(x)` when wrapped in `Call`).
+    Path {
+        base: Box<PrecResExpr>,
+        member: AlphanumSpan,
+    },
+    /// `Name::<u32, 8>` -- explicit generic arguments in expression position.
+    Turbofish {
+        base: Box<PrecResExpr>,
+        args: Vec<PrecGenericArg>,
+    },
+    /// `@width(T)` -- compile-time bit width of a type.
+    WidthOf(Box<PrecTypeExpr>),
 }
 type IndirectPrecResExpr = Box<PrecResExpr>;
 
@@ -216,6 +308,7 @@ pub struct StmtBlock {
 #[derive(Debug, Clone)]
 pub enum PrecResInnerStmt {
     VarDecl(VarDeclStmt),
+    ConstDecl(ConstDecl),
     MatchStmt(MatchStmt),
     CallStmt(CallStmt),
     IfThenElse(ITEStmt),
@@ -262,6 +355,10 @@ pub struct ITEStmt {
 #[derive(Debug, Clone)]
 pub struct VarDeclStmt {
     pub is_mutable: bool,
+    /// Set by `ir_state` on flattened register fields of a `state` container
+    /// inside a `sequence`, so `ir_pipe` lowers them as single-stage
+    /// persistent registers rather than per-item combinational locals.
+    pub is_persistent: bool,
     pub binding: VarBindingKind,
     pub ty_expr: Option<PrecTypeExpr>,
     pub assign_val: Option<PrecResExpr>,
@@ -363,6 +460,18 @@ pub enum BuiltinOp {
     /// `$error`, for a condition there is no point continuing past.
     Assert,
     Fatal,
+    // Compile-time math / type / assertion builtins.
+    // Compile-time queries & assertions.
+    Clog2,
+    Bits,
+    Width,
+    IsPow2,
+    StaticAssert,
+    // Balanced hardware synthesis intrinsics.
+    FirstOne,
+    LastOne,
+    OneHotMux,
+    Popcount,
     // Channels.
     TrySend,
     TryRecieve,
@@ -406,8 +515,21 @@ unsafe fn resolve_anum_span(anum_span: &AlphanumSpan) -> Result<AnumResolution, 
             "cast" => return Ok(AnumResolution::Builtin(BuiltinOp::Cast)),
             "assert" => return Ok(AnumResolution::Builtin(BuiltinOp::Assert)),
             "fatal" => return Ok(AnumResolution::Builtin(BuiltinOp::Fatal)),
+            "clog2" => return Ok(AnumResolution::Builtin(BuiltinOp::Clog2)),
+            "bits" => return Ok(AnumResolution::Builtin(BuiltinOp::Bits)),
+            "width" => return Ok(AnumResolution::Builtin(BuiltinOp::Width)),
+            "is_pow2" => return Ok(AnumResolution::Builtin(BuiltinOp::IsPow2)),
+            "static_assert" => return Ok(AnumResolution::Builtin(BuiltinOp::StaticAssert)),
+            "first_one" => return Ok(AnumResolution::Builtin(BuiltinOp::FirstOne)),
+            "last_one" => return Ok(AnumResolution::Builtin(BuiltinOp::LastOne)),
+            "onehot_mux" => return Ok(AnumResolution::Builtin(BuiltinOp::OneHotMux)),
+            "popcount" => return Ok(AnumResolution::Builtin(BuiltinOp::Popcount)),
             _ => return Err(()), // we dont know this one
         }
+    }
+    if str.as_bytes()[0] == b'`' {
+        let valid = str.len() >= 2 && !str.as_bytes()[1..].contains(&b'`');
+        return if valid { Ok(AnumResolution::Ref) } else { Err(()) };
     }
     let (ats_past_head, only_nums) = str.as_bytes().iter().fold((false, true), |acc, el| {
         (
@@ -478,6 +600,36 @@ unsafe fn resolve_stmt(char_ptr: *const u8, stmt: &InnerStmt) -> Result<PrecResI
                     components: vec![rs],
                 }))
             }
+            RawExpr::Call { base, args } => {
+                let base = resolve_precedence(char_ptr, base)?;
+                let mut argsp = Vec::new();
+                for arg in args {
+                    argsp.push(resolve_precedence(char_ptr, arg)?);
+                }
+                Ok(PrecResExpr::StmtBlock(StmtBlock {
+                    components: vec![PrecResInnerStmt::CallStmt(CallStmt { base, args: argsp })],
+                }))
+            }
+            // `else if cond then <block> else <block>` in statement position
+            // parses the inner `if` as a `RawExpr::Ternary` whose arms are
+            // statement blocks. Lower it as a nested `IfThenElse` statement so
+            // blocking ops (`@send`/`@rcv`/`bram`) and assignments work in
+            // chained `else if` arms.
+            RawExpr::Ternary { cond, then_e, else_e }
+                if matches!(flatten(then_e), RawExpr::StmtBlock(_))
+                    || matches!(flatten(else_e), RawExpr::StmtBlock(_) | RawExpr::Ternary { .. }) =>
+            {
+                let c = resolve_precedence(char_ptr, cond)?;
+                let t = wrap_in_block_if_standalone(char_ptr, then_e)?;
+                let e = wrap_in_block_if_standalone(char_ptr, else_e)?;
+                Ok(PrecResExpr::StmtBlock(StmtBlock {
+                    components: vec![PrecResInnerStmt::IfThenElse(ITEStmt {
+                        condition: c,
+                        then_case: t,
+                        else_case: Some(e),
+                    })],
+                }))
+            }
             expr => resolve_precedence(char_ptr, expr),
         }
     }
@@ -495,9 +647,17 @@ unsafe fn resolve_stmt(char_ptr: *const u8, stmt: &InnerStmt) -> Result<PrecResI
             };
             Ok(PrecResInnerStmt::VarDecl(VarDeclStmt {
                 is_mutable: var_decl_stmt.is_mutable,
+                is_persistent: false,
                 binding: var_decl_stmt.binding.clone(),
                 ty_expr: tyval,
                 assign_val: aval,
+            }))
+        }
+        InnerStmt::ConstDecl(c) => {
+            let value = resolve_precedence(char_ptr, &c.value)?;
+            Ok(PrecResInnerStmt::ConstDecl(ConstDecl {
+                name: c.name.clone(),
+                value,
             }))
         }
         InnerStmt::MatchStmt(match_stmt) => {
@@ -742,6 +902,26 @@ pub unsafe fn resolve_precedence(char_ptr: *const u8, expr: &RawExpr) -> Result<
                 index: right,
             })))
         }
+        RawExpr::DotVariant(name) => Ok(PrecResExpr::DotVariant(name.clone())),
+        RawExpr::Path { base, member } => {
+            let base = resolve_precedence(char_ptr, base)?;
+            Ok(PrecResExpr::Path {
+                base: Box::new(base),
+                member: member.clone(),
+            })
+        }
+        RawExpr::Turbofish { base, args } => {
+            let base = resolve_precedence(char_ptr, base)?;
+            let args = resolve_generic_args(char_ptr, args)?;
+            Ok(PrecResExpr::Turbofish {
+                base: Box::new(base),
+                args,
+            })
+        }
+        RawExpr::WidthOf(ty) => {
+            let resolved = resolve_type(char_ptr, ty)?;
+            Ok(PrecResExpr::WidthOf(Box::new(resolved)))
+        }
     }
 }
 
@@ -871,6 +1051,22 @@ unsafe fn resolve_many(
     Err(())
 }
 
+unsafe fn resolve_generic_args(
+    char_ptr: *const u8,
+    raw_args: &[RawGenericArg],
+) -> Result<Vec<PrecGenericArg>, ()> {
+    let mut out = Vec::with_capacity(raw_args.len());
+    for arg in raw_args {
+        let resolved = match arg {
+            RawGenericArg::Type(t) => PrecGenericArg::Type(resolve_type(char_ptr, t)?),
+            RawGenericArg::Const(e) => PrecGenericArg::Const(resolve_precedence(char_ptr, e)?),
+            RawGenericArg::Ident(s) => PrecGenericArg::Ident(s.clone()),
+        };
+        out.push(resolved);
+    }
+    Ok(out)
+}
+
 unsafe fn resolve_type(
     char_ptr: *const u8,
     raw_type_expr: &RawTypeExpr,
@@ -891,6 +1087,20 @@ unsafe fn resolve_type(
                 elem: Box::new(resolved_elem),
                 len: resolved_len,
                 kind: *kind,
+            })
+        },
+        RawTypeExpr::IntWidth { signed, width } => {
+            let resolved_width = resolve_precedence(char_ptr, width)?;
+            Ok(PrecTypeExpr::IntWidth {
+                signed: *signed,
+                width: Box::new(resolved_width),
+            })
+        },
+        RawTypeExpr::Generic { name, args } => {
+            let resolved_args = resolve_generic_args(char_ptr, args)?;
+            Ok(PrecTypeExpr::Generic {
+                name: name.clone(),
+                args: resolved_args,
             })
         },
     }
@@ -937,6 +1147,7 @@ pub unsafe fn resolve_precedence_for_process(
     let args = resolve_arg_tuple(char_ptr, &proc_decl.args)?;
     Ok(ProcessDecl {
         name: proc_decl.name.clone(),
+        generic_params: proc_decl.generic_params.clone(),
         args,
         body: items,
     })
@@ -960,9 +1171,15 @@ pub unsafe fn resolve_precedence_for_function(
         items.push(x?)
     }
     let args = resolve_arg_tuple(char_ptr, &proc_decl.args)?;
+    let return_type = match &proc_decl.return_type {
+        Some(t) => Some(resolve_type(char_ptr, t)?),
+        None => None,
+    };
     Ok(FunctionDecl {
         name: proc_decl.name.clone(),
+        generic_params: proc_decl.generic_params.clone(),
         args,
+        return_type,
         body: items,
     })
 }
@@ -991,6 +1208,7 @@ pub unsafe fn resolve_precedence_for_sequence(
     let args = resolve_arg_tuple(char_ptr, &proc_decl.args)?;
     Ok(SequenceDecl {
         name: proc_decl.name.clone(),
+        generic_params: proc_decl.generic_params.clone(),
         args,
         body: items,
     })
@@ -1036,13 +1254,19 @@ pub unsafe fn resolve_precedence_for_graph(
             }),
             RawGraphStmt::Instance(inst) => GraphStmt::Instance(GraphInstance {
                 module: inst.module.clone(),
+                generic_args: resolve_generic_args(char_ptr, &inst.generic_args)?,
                 args: inst.args.clone(),
             }),
         };
         body.push(item);
     }
     let args = resolve_arg_tuple(char_ptr, &graph_decl.args)?;
-    Ok(GraphDecl { name: graph_decl.name.clone(), args, body })
+    Ok(GraphDecl {
+        name: graph_decl.name.clone(),
+        generic_params: graph_decl.generic_params.clone(),
+        args,
+        body,
+    })
 }
 
 /// # Safety
@@ -1063,7 +1287,124 @@ pub unsafe fn resolve_precedence_for_struct(
         };
         fields.push(x);
     }
-    Ok(StructDecl { name: struct_decl.name.clone(), fields })
+    let mut static_asserts = Vec::new();
+    for sa in &struct_decl.static_asserts {
+        static_asserts.push(resolve_precedence_for_static_assert(char_ptr, sa)?);
+    }
+    Ok(StructDecl {
+        name: struct_decl.name.clone(),
+        generic_params: struct_decl.generic_params.clone(),
+        fields,
+        static_asserts,
+    })
+}
+
+/// # Safety
+///
+/// `char_ptr` must be the base of the same buffer the raw AST was parsed from.
+pub unsafe fn resolve_precedence_for_const(
+    char_ptr: *const u8,
+    decl: &RawConstDecl,
+) -> Result<ConstDecl, ()> {
+    let value = resolve_precedence(char_ptr, &decl.value)?;
+    Ok(ConstDecl { name: decl.name.clone(), value })
+}
+
+/// # Safety
+///
+/// `char_ptr` must be the base of the same buffer the raw AST was parsed from.
+pub unsafe fn resolve_precedence_for_type_alias(
+    char_ptr: *const u8,
+    decl: &RawTypeAliasDecl,
+) -> Result<TypeAliasDecl, ()> {
+    let target = resolve_type(char_ptr, &decl.target)?;
+    Ok(TypeAliasDecl {
+        name: decl.name.clone(),
+        generic_params: decl.generic_params.clone(),
+        target,
+    })
+}
+
+/// # Safety
+///
+/// `char_ptr` must be the base of the same buffer the raw AST was parsed from.
+pub unsafe fn resolve_precedence_for_static_assert(
+    char_ptr: *const u8,
+    sa: &RawStaticAssert,
+) -> Result<StaticAssert, ()> {
+    let cond = resolve_precedence(char_ptr, &sa.cond)?;
+    Ok(StaticAssert {
+        anchor: sa.anchor.clone(),
+        cond,
+        message: sa.message.clone(),
+    })
+}
+
+/// # Safety
+///
+/// `char_ptr` must be the base of the same buffer the raw AST was parsed from.
+pub unsafe fn resolve_precedence_for_state(
+    char_ptr: *const u8,
+    state_decl: &crate::lex::RawStateDecl,
+) -> Result<StateDecl, ()> {
+    let mut fields = Vec::new();
+    for f in &state_decl.fields {
+        let field_type = resolve_type(char_ptr, &f.field_type)?;
+        let init = match &f.init {
+            Some(e) => Some(resolve_precedence(char_ptr, e)?),
+            None => None,
+        };
+        fields.push(StateField {
+            name: f.name.clone(),
+            field_type,
+            init,
+        });
+    }
+    let mut static_asserts = Vec::new();
+    for sa in &state_decl.static_asserts {
+        static_asserts.push(resolve_precedence_for_static_assert(char_ptr, sa)?);
+    }
+    Ok(StateDecl {
+        name: state_decl.name.clone(),
+        generic_params: state_decl.generic_params.clone(),
+        fields,
+        static_asserts,
+    })
+}
+
+/// # Safety
+///
+/// `char_ptr` must be the base of the same buffer the raw AST was parsed from.
+pub unsafe fn resolve_precedence_for_impl(
+    char_ptr: *const u8,
+    impl_decl: &crate::lex::RawImplDecl,
+) -> Result<ImplDecl, ()> {
+    let target = resolve_type(char_ptr, &impl_decl.target)?;
+    let mut items = Vec::new();
+    for item in &impl_decl.items {
+        match item {
+            crate::lex::RawImplItem::Const(c) => {
+                items.push(ImplItem::Const(resolve_precedence_for_const(char_ptr, c)?));
+            }
+            crate::lex::RawImplItem::Fun { receiver, decl } => {
+                items.push(ImplItem::Fun {
+                    receiver: receiver.clone(),
+                    decl: resolve_precedence_for_function(char_ptr, decl)?,
+                });
+            }
+            crate::lex::RawImplItem::Proc { receiver, decl } => {
+                items.push(ImplItem::Proc {
+                    receiver: receiver.clone(),
+                    decl: resolve_precedence_for_function(char_ptr, decl)?,
+                });
+            }
+        }
+    }
+    Ok(ImplDecl {
+        keyword: impl_decl.keyword.clone(),
+        target,
+        items,
+    })
 }
 
 /// # Safety
@@ -1092,7 +1433,12 @@ pub unsafe fn resolve_precedence_for_enum(
         };
         variants.push(EnumVariant { name: field.name.clone(), value });
     }
-    Ok(EnumDecl { name: enum_decl.name.clone(), tag_type, variants })
+    Ok(EnumDecl {
+        name: enum_decl.name.clone(),
+        generic_params: enum_decl.generic_params.clone(),
+        tag_type,
+        variants,
+    })
 }
 
 #[test]

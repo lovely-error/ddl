@@ -20,6 +20,7 @@ DDL came from dissatisfaction with existing methods of creating designs for FPGA
 - [**Guide 4: Memory Patterns: ROMs, Block RAMs, and Multi-Port Register Files**](docs/guides/4-memory-and-register-files.md): `lutram` vs. `bram`, zero-cost BRAM stage alignment, and multi-write register files with `--lvt-bram`.
 - [**Guide 5: Simulation, Verification, and Build Workflows**](docs/guides/5-verification-and-simulation.md): Edge-triggered simulation assertions, SystemVerilog testbench templates, Verilator `-Wall` linting, and Makefiles.
 - [**Guide 6: Crossing a Clock Domain**](docs/guides/6-clock-domain-crossings.md): `--async-export` and `--async-extern` — naming a boundary that runs on another clock, the ports it adds, the constraint it needs, and what the reset handshake does for you.
+- [**Guide 7: Generics, Stateful Containers, and Standard Data Structures**](docs/guides/7-generics-and-data-structures.md): Backtick generic parameters (`` `T ``, `` `N ``), `impl` methods, `state` containers, multi-cycle `proc` methods, balanced synthesis intrinsics (`@first_one`, `@onehot_mux`, `@popcount`), and the external `std/` library.
 
 ### Architecture Deep Dives
 - [**FIFO Boundary Adapters & Export Architecture**](docs/fifo-boundaries-and-export.md): Standard Show-Ahead (zero read latency) FIFO interfaces at module boundaries, compiler-generated adapters (`ir_adapt.rs`), use-graph root discovery, dead-code pruning, and wrapper generation (`ir_export.rs`).
@@ -87,6 +88,8 @@ src/
 ├── source.rs       Source file manager and import resolution
 ├── lex.rs          Lexer and token definitions
 ├── parse.rs        Recursive-descent parser and AST representation
+├── mono.rs         Backtick generic kind inference, monomorphization, and impl method lowering
+├── ir_state.rs     Stateful container (`state`) flattening and hygienic `fun`/`proc` inlining
 ├── symbols.rs      Symbol table and lexical scope resolution
 ├── ty.rs           Type inference, validation, and width checking
 ├── ir.rs           Typed Static Single Assignment (SSA) intermediate representation
@@ -99,6 +102,8 @@ src/
 ├── ir_match.rs     Lowers match expressions into case statements
 ├── verilog.rs      Synthesizable Verilog-2005 code generator
 └── diag.rs         Source diagnostics and caret rendering
+
+std/                External standard library (`Option`, `BitSet`, `Lru`/`TreePlru`, `Cam`, maps, queues, `BramHeap`)
 ```
 
 

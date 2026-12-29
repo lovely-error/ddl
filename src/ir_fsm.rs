@@ -334,6 +334,7 @@ impl Hoister<'_> {
             let name = self.fresh();
             pre.push(PrecResInnerStmt::VarDecl(crate::parse::VarDeclStmt {
                 is_mutable: false,
+                is_persistent: false,
                 binding: crate::lex::VarBindingKind::PlainName(name.clone()),
                 ty_expr: None,
                 assign_val: Some(PrecResExpr::SubscriptAccess(Box::new(
@@ -360,6 +361,7 @@ impl Hoister<'_> {
                     let name = self.fresh();
                     pre.push(PrecResInnerStmt::VarDecl(crate::parse::VarDeclStmt {
                         is_mutable: false,
+                        is_persistent: false,
                         binding: crate::lex::VarBindingKind::PlainName(name.clone()),
                         ty_expr: None,
                         assign_val: Some(condition),
@@ -441,6 +443,7 @@ impl Hoister<'_> {
                 let assign_val = d.assign_val.as_ref().map(|e| self.expr(e, &mut pre));
                 PrecResInnerStmt::VarDecl(crate::parse::VarDeclStmt {
                     is_mutable: d.is_mutable,
+                    is_persistent: d.is_persistent,
                     binding: d.binding.clone(),
                     ty_expr: d.ty_expr.clone(),
                     assign_val,
@@ -889,8 +892,13 @@ fn schedule<'a>(
                 }
             };
             // Statements after the loop are reachable only by `break`, so they
-            // are placed first: the loop's exit is where they start.
+            // are placed first: the loop's exit is where they start. Pinning
+            // `after` stops `place_pending` on one `break` path from merging
+            // its pre-break assignments into the shared exit state.
             let after = place_pending(&mut pending, target, cont, states);
+            if let Target::State(ix) = after {
+                states[ix].pinned = true;
+            }
             // A placeholder for the top of this loop. Its index is known now;
             // where it points is known once the body has been scheduled.
             states.push(State::dead());
@@ -1772,11 +1780,12 @@ pub fn lower_blocking(
         // payload.
         let barrier_value = match st.barrier.as_ref().and_then(|b| b.value.as_ref()) {
             Some(expr) => {
+                let want = st.barrier.as_ref().map(|b| low.pipes[b.pipe()].ty.clone());
                 let depth = crate::ir::expr_anchor(expr).map(|at| {
                     let span = low.span_of(&at);
                     low.push_anchor(span)
                 });
-                let v = crate::ir::lower_expr(&mut low, expr, &env, sink)?;
+                let v = crate::ir::lower_expr_expecting(&mut low, expr, want.as_ref(), &env, sink)?;
                 if let Some(depth) = depth {
                     low.pop_anchor(depth);
                 }
