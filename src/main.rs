@@ -343,8 +343,13 @@ fn run_build(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let verilog = match driver::compile(&map, &opts, args.emit) {
-        Ok(v) => v,
+    let verilog = match driver::compile_with_warnings(&map, &opts, args.emit) {
+        Ok(res) => {
+            if !res.warnings.is_empty() {
+                driver::report(&map, &res.warnings);
+            }
+            res.output
+        }
         Err(diags) => {
             driver::report(&map, &diags);
             return ExitCode::FAILURE;
@@ -577,8 +582,13 @@ fn run_check(args: &[String]) -> ExitCode {
         max_const_steps: args.max_const_steps,
         ..EmitOptions::default()
     };
-    match driver::check(&map, &opts) {
-        Ok(()) => ExitCode::SUCCESS,
+    match driver::check_with_warnings(&map, &opts) {
+        Ok(warnings) => {
+            if !warnings.is_empty() {
+                driver::report(&map, &warnings);
+            }
+            ExitCode::SUCCESS
+        }
         Err(diags) => {
             driver::report(&map, &diags);
             ExitCode::FAILURE

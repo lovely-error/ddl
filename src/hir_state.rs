@@ -10,7 +10,7 @@
 //! Downstream hardware passes (`ir`, `ir_fsm`, `ir_pipe`) therefore see only
 //! concrete `RegId`, `MemId`, `LocalId`, and standard control flow.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::bitval::{BitVal, ConstVal};
 use crate::diag::{Diag, DiagSink, Span};
@@ -28,14 +28,6 @@ const MAX_INLINE_DEPTH: usize = 32;
 /// Flattens all `state` containers and inlines all `state` method calls across
 /// every `process` and `sequence` in `program`.
 pub fn flatten_program(mut program: HirProgram, sink: &mut DiagSink) -> HirProgram {
-    let any_state_vars = program.procs.iter().any(|p| !p.state_vars.is_empty())
-        || program.seqs.iter().any(|s| !s.state_vars.is_empty());
-    if !any_state_vars {
-        program.states.clear();
-        program.state_methods.clear();
-        return program;
-    }
-
     let states: HashMap<StateId, HirStateDef> = program
         .states
         .iter()
@@ -48,6 +40,18 @@ pub fn flatten_program(mut program: HirProgram, sink: &mut DiagSink) -> HirProgr
         .cloned()
         .map(|m| (m.id, m))
         .collect();
+
+    // Emit non-fatal timing warnings before flattening/inlining erases the
+    // original receiver names and method boundaries.
+    warn_chained_state_calls(&program, &states, &methods, sink);
+
+    let any_state_vars = program.procs.iter().any(|p| !p.state_vars.is_empty())
+        || program.seqs.iter().any(|s| !s.state_vars.is_empty());
+    if !any_state_vars {
+        program.states.clear();
+        program.state_methods.clear();
+        return program;
+    }
 
     for proc in &mut program.procs {
         if !proc.state_vars.is_empty() {
@@ -63,6 +67,700 @@ pub fn flatten_program(mut program: HirProgram, sink: &mut DiagSink) -> HirProgr
     program.states.clear();
     program.state_methods.clear();
     program
+}
+
+// ---- Chained Same-Cycle `state` Method Timing Warning --------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ChainRoot {
+    Var(StateVarId),
+    SelfParam,
+}
+
+type LeafKey = (ChainRoot, Vec<usize>);
+
+#[derive(Debug, Clone)]
+struct PriorMutation {
+    recv_name: String,
+    method_name: String,
+    span: Span,
+}
+
+type MutMap = BTreeMap<LeafKey, PriorMutation>;
+
+#[derive(Debug, Clone, Default)]
+struct MethodFootprint {
+    /// Leaf field paths relative to `self` (`[sub_state_ix..., leaf_field_ix]`)
+    /// read by this method (including transitive helper calls on `self`).
+    reads: BTreeSet<Vec<usize>>,
+    /// Leaf field paths relative to `self` (`[sub_state_ix..., leaf_field_ix]`)
+    /// written by this method (including transitive helper calls on `self`).
+    writes: BTreeSet<Vec<usize>>,
+}
+
+fn compute_all_footprints(
+    methods: &HashMap<StateMethodId, HirStateMethod>,
+) -> HashMap<StateMethodId, MethodFootprint> {
+    let mut cache: HashMap<StateMethodId, MethodFootprint> = HashMap::new();
+    let mut visiting: HashSet<StateMethodId> = HashSet::new();
+    let mut ids: Vec<StateMethodId> = methods.keys().copied().collect();
+    ids.sort_by_key(|id| id.0);
+    for id in ids {
+        compute_method_footprint(id, methods, &mut cache, &mut visiting);
+    }
+    cache
+}
+
+fn compute_method_footprint(
+    method_id: StateMethodId,
+    methods: &HashMap<StateMethodId, HirStateMethod>,
+    cache: &mut HashMap<StateMethodId, MethodFootprint>,
+    visiting: &mut HashSet<StateMethodId>,
+) -> MethodFootprint {
+    if let Some(cached) = cache.get(&method_id) {
+        return cached.clone();
+    }
+    if !visiting.insert(method_id) {
+        return MethodFootprint::default();
+    }
+    let mut fp = MethodFootprint::default();
+    if let Some(method) = methods.get(&method_id) {
+        collect_fp_stmts(&method.body, methods, cache, visiting, &mut fp);
+    }
+    visiting.remove(&method_id);
+    cache.insert(method_id, fp.clone());
+    fp
+}
+
+fn push_self_leaf(receiver: &HirStateRef, field_ix: usize, set: &mut BTreeSet<Vec<usize>>) {
+    if receiver.root != HirStateRoot::SelfParam {
+        return;
+    }
+    let mut path = receiver.sub_path.clone();
+    path.push(field_ix);
+    set.insert(path);
+}
+
+fn propagate_callee_fp(
+    receiver: &HirStateRef,
+    callee_id: StateMethodId,
+    methods: &HashMap<StateMethodId, HirStateMethod>,
+    cache: &mut HashMap<StateMethodId, MethodFootprint>,
+    visiting: &mut HashSet<StateMethodId>,
+    out: &mut MethodFootprint,
+) {
+    if receiver.root != HirStateRoot::SelfParam {
+        return;
+    }
+    let sub = compute_method_footprint(callee_id, methods, cache, visiting);
+    for r in &sub.reads {
+        let mut full = receiver.sub_path.clone();
+        full.extend_from_slice(r);
+        out.reads.insert(full);
+    }
+    for w in &sub.writes {
+        let mut full = receiver.sub_path.clone();
+        full.extend_from_slice(w);
+        out.writes.insert(full);
+    }
+}
+
+fn collect_fp_lvalue(
+    lv: &HirLvalue,
+    methods: &HashMap<StateMethodId, HirStateMethod>,
+    cache: &mut HashMap<StateMethodId, MethodFootprint>,
+    visiting: &mut HashSet<StateMethodId>,
+    fp: &mut MethodFootprint,
+) {
+    match &lv.base {
+        HirLvalueBase::StateField { receiver, field_ix } => {
+            push_self_leaf(receiver, *field_ix, &mut fp.writes);
+            // Partial update (`self.arr[i] = v` or `self.s.f = v`) preserves
+            // untouched bits/elements, so it also reads the leaf register.
+            if !lv.steps.is_empty() {
+                push_self_leaf(receiver, *field_ix, &mut fp.reads);
+            }
+        }
+        HirLvalueBase::Mem(HirMemRef::StateField { receiver, field_ix }) => {
+            push_self_leaf(receiver, *field_ix, &mut fp.writes);
+        }
+        HirLvalueBase::Local(_)
+        | HirLvalueBase::Reg(_)
+        | HirLvalueBase::Mem(HirMemRef::Direct(_)) => {}
+    }
+    for st in &lv.steps {
+        if let HirLvalueStep::DynIndex { index, .. } = st {
+            collect_fp_expr(index, methods, cache, visiting, fp);
+        }
+    }
+}
+
+fn collect_fp_call_arg(
+    arg: &HirCallArg,
+    methods: &HashMap<StateMethodId, HirStateMethod>,
+    cache: &mut HashMap<StateMethodId, MethodFootprint>,
+    visiting: &mut HashSet<StateMethodId>,
+    fp: &mut MethodFootprint,
+) {
+    match arg {
+        HirCallArg::In(e) => collect_fp_expr(e, methods, cache, visiting, fp),
+        HirCallArg::InOut { read, target } => {
+            collect_fp_expr(read, methods, cache, visiting, fp);
+            collect_fp_lvalue(target, methods, cache, visiting, fp);
+        }
+    }
+}
+
+fn collect_fp_stmts(
+    stmts: &[HirStmt],
+    methods: &HashMap<StateMethodId, HirStateMethod>,
+    cache: &mut HashMap<StateMethodId, MethodFootprint>,
+    visiting: &mut HashSet<StateMethodId>,
+    fp: &mut MethodFootprint,
+) {
+    for stmt in stmts {
+        match stmt {
+            HirStmt::Bind { init, .. }
+            | HirStmt::BlockingSend { value: init, .. }
+            | HirStmt::PriorityEnc { mask: init, .. }
+            | HirStmt::TryCast { arg: init, .. }
+            | HirStmt::EffectExpr { expr: init, .. }
+            | HirStmt::Assert { cond: init, .. } => {
+                collect_fp_expr(init, methods, cache, visiting, fp);
+            }
+            HirStmt::CallMulti { args, assign_dest, .. } => {
+                for a in args {
+                    collect_fp_call_arg(a, methods, cache, visiting, fp);
+                }
+                if let Some(lv) = assign_dest {
+                    collect_fp_lvalue(lv, methods, cache, visiting, fp);
+                }
+            }
+            HirStmt::StateCallStmt { receiver, method, args, dest, .. } => {
+                for a in args {
+                    collect_fp_call_arg(a, methods, cache, visiting, fp);
+                }
+                if let HirStateCallDest::Assign(lv) = dest {
+                    collect_fp_lvalue(lv, methods, cache, visiting, fp);
+                }
+                propagate_callee_fp(receiver, *method, methods, cache, visiting, fp);
+            }
+            HirStmt::Assign { lvalue, rvalue, .. } => {
+                collect_fp_lvalue(lvalue, methods, cache, visiting, fp);
+                collect_fp_expr(rvalue, methods, cache, visiting, fp);
+            }
+            HirStmt::If { cond, then_body, else_body, .. } => {
+                collect_fp_expr(cond, methods, cache, visiting, fp);
+                collect_fp_stmts(then_body, methods, cache, visiting, fp);
+                collect_fp_stmts(else_body, methods, cache, visiting, fp);
+            }
+            HirStmt::Match { scrutinee, arms, .. } => {
+                collect_fp_expr(scrutinee, methods, cache, visiting, fp);
+                for arm in arms {
+                    collect_fp_stmts(&arm.body, methods, cache, visiting, fp);
+                }
+            }
+            HirStmt::For { lo, hi, body, .. } => {
+                if *hi > *lo {
+                    collect_fp_stmts(body, methods, cache, visiting, fp);
+                }
+            }
+            HirStmt::Loop { body, .. } => {
+                collect_fp_stmts(body, methods, cache, visiting, fp);
+            }
+            HirStmt::Return { value: Some(v), .. } => {
+                collect_fp_expr(v, methods, cache, visiting, fp);
+            }
+            HirStmt::Return { value: None, .. }
+            | HirStmt::BlockingRecv { .. }
+            | HirStmt::TryRecv { .. }
+            | HirStmt::Peek { .. }
+            | HirStmt::Break { .. } => {}
+        }
+    }
+}
+
+fn collect_fp_expr(
+    expr: &HirExpr,
+    methods: &HashMap<StateMethodId, HirStateMethod>,
+    cache: &mut HashMap<StateMethodId, MethodFootprint>,
+    visiting: &mut HashSet<StateMethodId>,
+    fp: &mut MethodFootprint,
+) {
+    match &expr.kind {
+        HirExprKind::StateField { receiver, field_ix } => {
+            push_self_leaf(receiver, *field_ix, &mut fp.reads);
+        }
+        HirExprKind::MemRead { mem, index } => {
+            if let HirMemRef::StateField { receiver, field_ix } = mem {
+                push_self_leaf(receiver, *field_ix, &mut fp.reads);
+            }
+            collect_fp_expr(index, methods, cache, visiting, fp);
+        }
+        HirExprKind::StateCall { receiver, method, args } => {
+            for a in args {
+                collect_fp_expr(a, methods, cache, visiting, fp);
+            }
+            propagate_callee_fp(receiver, *method, methods, cache, visiting, fp);
+        }
+        HirExprKind::Bin { lhs, rhs, .. }
+        | HirExprKind::Pow { lhs, rhs }
+        | HirExprKind::Cmp { lhs, rhs, .. } => {
+            collect_fp_expr(lhs, methods, cache, visiting, fp);
+            collect_fp_expr(rhs, methods, cache, visiting, fp);
+        }
+        HirExprKind::Un { arg, .. }
+        | HirExprKind::Slice { arg, .. }
+        | HirExprKind::Field { base: arg, .. }
+        | HirExprKind::Repeat { arg, .. }
+        | HirExprKind::ZExt { arg, .. }
+        | HirExprKind::SExt { arg, .. }
+        | HirExprKind::Trunc { arg, .. }
+        | HirExprKind::Cast { arg }
+        | HirExprKind::Popcount { mask: arg }
+        | HirExprKind::TrySend { value: arg, .. } => {
+            collect_fp_expr(arg, methods, cache, visiting, fp);
+        }
+        HirExprKind::DynSlice { arg, base, .. } => {
+            collect_fp_expr(arg, methods, cache, visiting, fp);
+            collect_fp_expr(base, methods, cache, visiting, fp);
+        }
+        HirExprKind::ArrayIndex { base, index, .. } => {
+            collect_fp_expr(base, methods, cache, visiting, fp);
+            collect_fp_expr(index, methods, cache, visiting, fp);
+        }
+        HirExprKind::OneHotMux { mask, array } => {
+            collect_fp_expr(mask, methods, cache, visiting, fp);
+            collect_fp_expr(array, methods, cache, visiting, fp);
+        }
+        HirExprKind::Concat(ps) | HirExprKind::Call { args: ps, .. } => {
+            for p in ps {
+                collect_fp_expr(p, methods, cache, visiting, fp);
+            }
+        }
+        HirExprKind::Select { cond, then_val, else_val } => {
+            collect_fp_expr(cond, methods, cache, visiting, fp);
+            collect_fp_expr(then_val, methods, cache, visiting, fp);
+            collect_fp_expr(else_val, methods, cache, visiting, fp);
+        }
+        HirExprKind::Const(_)
+        | HirExprKind::Uninit
+        | HirExprKind::Local(_)
+        | HirExprKind::Reg(_)
+        | HirExprKind::DropPipe { .. } => {}
+    }
+}
+
+fn warn_chained_state_calls(
+    program: &HirProgram,
+    states: &HashMap<StateId, HirStateDef>,
+    methods: &HashMap<StateMethodId, HirStateMethod>,
+    sink: &mut DiagSink,
+) {
+    let footprints = compute_all_footprints(methods);
+    let mut warned_spans: HashSet<Span> = HashSet::new();
+
+    for m in &program.state_methods {
+        let mut checker = ChainChecker {
+            states,
+            methods,
+            footprints: &footprints,
+            state_vars: &[],
+            self_state_id: Some(m.state_id),
+            sink,
+            warned_spans: &mut warned_spans,
+        };
+        let mut mutated = MutMap::new();
+        checker.check_stmts(&m.body, &mut mutated);
+    }
+
+    for proc in &program.procs {
+        if proc.state_vars.is_empty() {
+            continue;
+        }
+        let mut checker = ChainChecker {
+            states,
+            methods,
+            footprints: &footprints,
+            state_vars: &proc.state_vars,
+            self_state_id: None,
+            sink,
+            warned_spans: &mut warned_spans,
+        };
+        let mut mutated = MutMap::new();
+        checker.check_stmts(&proc.body, &mut mutated);
+    }
+
+    for seq in &program.seqs {
+        if seq.state_vars.is_empty() {
+            continue;
+        }
+        let mut checker = ChainChecker {
+            states,
+            methods,
+            footprints: &footprints,
+            state_vars: &seq.state_vars,
+            self_state_id: None,
+            sink,
+            warned_spans: &mut warned_spans,
+        };
+        // Each `|||` stage in a `sequence` is a distinct clock cycle.
+        for stage in &seq.stages {
+            let mut mutated = MutMap::new();
+            checker.check_stmts(stage, &mut mutated);
+        }
+    }
+}
+
+struct ChainChecker<'a, 'b> {
+    states: &'a HashMap<StateId, HirStateDef>,
+    methods: &'a HashMap<StateMethodId, HirStateMethod>,
+    footprints: &'a HashMap<StateMethodId, MethodFootprint>,
+    state_vars: &'a [HirStateVar],
+    self_state_id: Option<StateId>,
+    sink: &'a mut DiagSink<'b>,
+    warned_spans: &'a mut HashSet<Span>,
+}
+
+fn chain_root_of(receiver: &HirStateRef) -> ChainRoot {
+    match receiver.root {
+        HirStateRoot::Var(id) => ChainRoot::Var(id),
+        HirStateRoot::SelfParam => ChainRoot::SelfParam,
+    }
+}
+
+fn merge_muts(mut a: MutMap, b: MutMap) -> MutMap {
+    for (k, v) in b {
+        a.entry(k)
+            .and_modify(|cur| {
+                if v.span.lo >= cur.span.lo {
+                    *cur = v.clone();
+                }
+            })
+            .or_insert(v);
+    }
+    a
+}
+
+fn stmts_always_exit(stmts: &[HirStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        HirStmt::Return { .. } | HirStmt::Break { .. } => true,
+        HirStmt::If { then_body, else_body, .. } => {
+            !else_body.is_empty()
+                && stmts_always_exit(then_body)
+                && stmts_always_exit(else_body)
+        }
+        HirStmt::Match { arms, .. } => {
+            !arms.is_empty()
+                && arms.iter().all(|a| a.is_unreachable || stmts_always_exit(&a.body))
+        }
+        _ => false,
+    })
+}
+
+impl<'a, 'b> ChainChecker<'a, 'b> {
+    fn format_path(&self, root: ChainRoot, path: &[usize]) -> String {
+        let (mut name, mut cur_state) = match root {
+            ChainRoot::Var(sv_id) => {
+                let sv = &self.state_vars[sv_id.0 as usize];
+                (sv.name.clone(), Some(sv.state_id))
+            }
+            ChainRoot::SelfParam => ("self".to_string(), self.self_state_id),
+        };
+        for &fix in path {
+            if let Some(sid) = cur_state
+                && let Some(sdef) = self.states.get(&sid)
+                && let Some(field) = sdef.fields.get(fix)
+            {
+                name.push('.');
+                name.push_str(&field.name);
+                cur_state = match &field.kind {
+                    HirStateFieldKind::SubState(sub_id) => Some(*sub_id),
+                    _ => None,
+                };
+            }
+        }
+        name
+    }
+
+    fn format_field_list(&self, keys: &[LeafKey]) -> String {
+        const MAX_LISTED: usize = 3;
+        let mut parts: Vec<String> = keys
+            .iter()
+            .take(MAX_LISTED)
+            .map(|(root, path)| format!("`{}`", self.format_path(*root, path)))
+            .collect();
+        if keys.len() > MAX_LISTED {
+            parts.push(format!("... (+{} more)", keys.len() - MAX_LISTED));
+        }
+        parts.join(", ")
+    }
+
+    fn record_state_call(
+        &mut self,
+        receiver: &HirStateRef,
+        method_id: StateMethodId,
+        span: Span,
+        mutated: &mut MutMap,
+    ) {
+        let Some(method) = self.methods.get(&method_id) else {
+            return;
+        };
+        let Some(fp) = self.footprints.get(&method_id) else {
+            return;
+        };
+
+        let root = chain_root_of(receiver);
+        let recv_name = self.format_path(root, &receiver.sub_path);
+
+        let qualify = |rel: &[usize]| -> LeafKey {
+            let mut full = receiver.sub_path.clone();
+            full.extend_from_slice(rel);
+            (root, full)
+        };
+
+        let mut overlapping_keys: Vec<LeafKey> = Vec::new();
+        let mut latest_prev: Option<PriorMutation> = None;
+        for rel in fp.reads.union(&fp.writes) {
+            let key = qualify(rel);
+            if let Some(prev) = mutated.get(&key) {
+                overlapping_keys.push(key);
+                let replace = match &latest_prev {
+                    None => true,
+                    Some(cur) => prev.span.lo >= cur.span.lo,
+                };
+                if replace {
+                    latest_prev = Some(prev.clone());
+                }
+            }
+        }
+
+        let is_mutating_call = method.self_mut && !fp.writes.is_empty();
+
+        if let Some(prev) = latest_prev
+            && self.warned_spans.insert(span)
+        {
+            let field_list = self.format_field_list(&overlapping_keys);
+            let diag = if is_mutating_call {
+                Diag::warning(
+                    span,
+                    format!(
+                        "chained mutating state call `{}.{}(...)` after `{}.{}(...)` in the same cycle",
+                        recv_name, method.name, prev.recv_name, prev.method_name
+                    ),
+                )
+                .with_note(format!(
+                    "both touch {}; sequential `inout self` calls on overlapping `state` fields stack their combinational logic in series; consider combining them into one parallel method or splitting across cycles",
+                    field_list
+                ))
+            } else {
+                Diag::warning(
+                    span,
+                    format!(
+                        "state read `{}.{}(...)` follows mutating call `{}.{}(...)` in the same cycle",
+                        recv_name, method.name, prev.recv_name, prev.method_name
+                    ),
+                )
+                .with_note(format!(
+                    "reads {} mutated earlier in the same cycle; reading a `state` field after mutating it chains the lookup behind the update mux network; consider reading before mutating with an explicit bypass",
+                    field_list
+                ))
+            };
+            self.sink.push(diag);
+        }
+
+        if method.is_proc {
+            // A `proc` state method may cross clock cycles before returning.
+            mutated.clear();
+        } else if is_mutating_call {
+            let pm = PriorMutation {
+                recv_name,
+                method_name: method.name.clone(),
+                span,
+            };
+            for rel in &fp.writes {
+                mutated.insert(qualify(rel), pm.clone());
+            }
+        }
+    }
+
+    fn check_stmts(&mut self, stmts: &[HirStmt], mutated: &mut MutMap) {
+        for stmt in stmts {
+            self.check_stmt(stmt, mutated);
+            if matches!(stmt, HirStmt::Return { .. } | HirStmt::Break { .. }) {
+                break;
+            }
+        }
+    }
+
+    fn check_stmt(&mut self, stmt: &HirStmt, mutated: &mut MutMap) {
+        match stmt {
+            HirStmt::Bind { init, .. } => self.check_expr(init, mutated),
+            HirStmt::BlockingRecv { .. } => {
+                mutated.clear();
+            }
+            HirStmt::BlockingSend { value, .. } => {
+                self.check_expr(value, mutated);
+                mutated.clear();
+            }
+            HirStmt::TryRecv { .. } | HirStmt::Peek { .. } | HirStmt::Break { .. } => {}
+            HirStmt::PriorityEnc { mask, .. } => self.check_expr(mask, mutated),
+            HirStmt::TryCast { arg, .. } => self.check_expr(arg, mutated),
+            HirStmt::CallMulti { args, assign_dest, .. } => {
+                for a in args {
+                    self.check_call_arg(a, mutated);
+                }
+                if let Some(lv) = assign_dest {
+                    self.check_lvalue(lv, mutated);
+                }
+            }
+            HirStmt::StateCallStmt { receiver, method, args, dest, span } => {
+                for a in args {
+                    self.check_call_arg(a, mutated);
+                }
+                if let HirStateCallDest::Assign(lv) = dest {
+                    self.check_lvalue(lv, mutated);
+                }
+                self.record_state_call(receiver, *method, *span, mutated);
+            }
+            HirStmt::Assign { lvalue, rvalue, .. } => {
+                self.check_lvalue(lvalue, mutated);
+                self.check_expr(rvalue, mutated);
+            }
+            HirStmt::EffectExpr { expr, .. } => self.check_expr(expr, mutated),
+            HirStmt::If { cond, then_body, else_body, .. } => {
+                self.check_expr(cond, mutated);
+                let mut then_mut = mutated.clone();
+                let mut else_mut = mutated.clone();
+                self.check_stmts(then_body, &mut then_mut);
+                self.check_stmts(else_body, &mut else_mut);
+                let then_exits = stmts_always_exit(then_body);
+                let else_exits = !else_body.is_empty() && stmts_always_exit(else_body);
+                *mutated = match (then_exits, else_exits) {
+                    (true, true) => MutMap::new(),
+                    (true, false) => else_mut,
+                    (false, true) => then_mut,
+                    (false, false) => merge_muts(then_mut, else_mut),
+                };
+            }
+            HirStmt::Match { scrutinee, arms, .. } => {
+                self.check_expr(scrutinee, mutated);
+                if arms.is_empty() {
+                    return;
+                }
+                let mut merged = MutMap::new();
+                for arm in arms {
+                    let mut arm_mut = mutated.clone();
+                    self.check_stmts(&arm.body, &mut arm_mut);
+                    if !arm.is_unreachable && !stmts_always_exit(&arm.body) {
+                        merged = merge_muts(merged, arm_mut);
+                    }
+                }
+                *mutated = merged;
+            }
+            HirStmt::For { lo, hi, body, .. } => {
+                if *hi <= *lo {
+                    return;
+                }
+                self.check_stmts(body, mutated);
+                // A `for` loop with >= 2 iterations unrolls in the same cycle;
+                // a second pass catches iteration-to-iteration chaining.
+                if hi.saturating_sub(*lo) >= 2 {
+                    self.check_stmts(body, mutated);
+                }
+            }
+            HirStmt::Loop { body, .. } => {
+                let mut loop_mut = MutMap::new();
+                self.check_stmts(body, &mut loop_mut);
+                mutated.clear();
+            }
+            HirStmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    self.check_expr(v, mutated);
+                }
+            }
+            HirStmt::Assert { cond, .. } => self.check_expr(cond, mutated),
+        }
+    }
+
+    fn check_call_arg(&mut self, arg: &HirCallArg, mutated: &mut MutMap) {
+        match arg {
+            HirCallArg::In(e) => self.check_expr(e, mutated),
+            HirCallArg::InOut { read, target } => {
+                self.check_expr(read, mutated);
+                self.check_lvalue(target, mutated);
+            }
+        }
+    }
+
+    fn check_lvalue(&mut self, lv: &HirLvalue, mutated: &mut MutMap) {
+        for st in &lv.steps {
+            if let HirLvalueStep::DynIndex { index, .. } = st {
+                self.check_expr(index, mutated);
+            }
+        }
+    }
+
+    fn check_expr(&mut self, expr: &HirExpr, mutated: &mut MutMap) {
+        match &expr.kind {
+            HirExprKind::StateCall { receiver, method, args } => {
+                for a in args {
+                    self.check_expr(a, mutated);
+                }
+                self.record_state_call(receiver, *method, expr.span, mutated);
+            }
+            HirExprKind::MemRead { index, .. } => self.check_expr(index, mutated),
+            HirExprKind::Bin { lhs, rhs, .. }
+            | HirExprKind::Pow { lhs, rhs }
+            | HirExprKind::Cmp { lhs, rhs, .. } => {
+                self.check_expr(lhs, mutated);
+                self.check_expr(rhs, mutated);
+            }
+            HirExprKind::Un { arg, .. }
+            | HirExprKind::Slice { arg, .. }
+            | HirExprKind::Field { base: arg, .. }
+            | HirExprKind::Repeat { arg, .. }
+            | HirExprKind::ZExt { arg, .. }
+            | HirExprKind::SExt { arg, .. }
+            | HirExprKind::Trunc { arg, .. }
+            | HirExprKind::Cast { arg }
+            | HirExprKind::Popcount { mask: arg }
+            | HirExprKind::TrySend { value: arg, .. } => self.check_expr(arg, mutated),
+            HirExprKind::DynSlice { arg, base, .. } => {
+                self.check_expr(arg, mutated);
+                self.check_expr(base, mutated);
+            }
+            HirExprKind::ArrayIndex { base, index, .. } => {
+                self.check_expr(base, mutated);
+                self.check_expr(index, mutated);
+            }
+            HirExprKind::OneHotMux { mask, array } => {
+                self.check_expr(mask, mutated);
+                self.check_expr(array, mutated);
+            }
+            HirExprKind::Concat(ps) => {
+                for p in ps {
+                    self.check_expr(p, mutated);
+                }
+            }
+            HirExprKind::Select { cond, then_val, else_val } => {
+                self.check_expr(cond, mutated);
+                self.check_expr(then_val, mutated);
+                self.check_expr(else_val, mutated);
+            }
+            HirExprKind::Call { args, .. } => {
+                for a in args {
+                    self.check_expr(a, mutated);
+                }
+            }
+            HirExprKind::Const(_)
+            | HirExprKind::Uninit
+            | HirExprKind::Local(_)
+            | HirExprKind::Reg(_)
+            | HirExprKind::StateField { .. }
+            | HirExprKind::DropPipe { .. } => {}
+        }
+    }
 }
 
 // ---- Per-Module Flattening Context ---------------------------------------

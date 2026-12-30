@@ -723,3 +723,150 @@ process Bad (req: buffer in u8, rsp: buffer out u8)
     let rendered = map.render_all(&diags);
     assert!(rendered.contains("Cam size N must be in 1..=64"), "got:\n{}", rendered);
 }
+
+#[test]
+fn std_cam_remove_and_put_and_n1_edge_cases() {
+    // Packed request (22 bits):
+    //   [21]: do_rm | [20:17]: rm_key | [16]: do_put | [15:12]: put_key |
+    //   [11:4]: put_val | [3:0]: lookup_key (read-before-mutate)
+    // Packed response (10 bits):
+    //   [9]: put_ok | [8]: found_before | [7:0]: val_before
+    let src = "\
+import \"std/cam.ddl\"
+
+process CamRmPutTester (req: buffer in u22, rsp: buffer out u10)
+    var c: Cam<u4, u8, 4>
+    loop
+        let r = @rcv(req)
+        let do_rm: u1 = @slice(r, 21, 1)
+        let rm_key: u4 = @slice(r, 17, 4)
+        let do_put: u1 = @slice(r, 16, 1)
+        let put_key: u4 = @slice(r, 12, 4)
+        let put_val: u8 = @slice(r, 4, 8)
+        let q_key: u4 = @slice(r, 0, 4)
+        let before = c.get(q_key)
+        let ok = c.remove_and_put(do_rm, rm_key, do_put, put_key, put_val)
+        @send(rsp, (@zext(ok, 10) << 9) | (@zext(before.is_some(), 10) << 8) | @zext(before.unwrap_or(8'd0), 10))
+
+process CamN1Tester (req: buffer in u22, rsp: buffer out u10)
+    var c: Cam<u4, u8, 1>
+    loop
+        let r = @rcv(req)
+        let do_rm: u1 = @slice(r, 21, 1)
+        let rm_key: u4 = @slice(r, 17, 4)
+        let do_put: u1 = @slice(r, 16, 1)
+        let put_key: u4 = @slice(r, 12, 4)
+        let put_val: u8 = @slice(r, 4, 8)
+        let q_key: u4 = @slice(r, 0, 4)
+        let before = c.get(q_key)
+        let ok = c.remove_and_put(do_rm, rm_key, do_put, put_key, put_val)
+        @send(rsp, (@zext(ok, 10) << 9) | (@zext(before.is_some(), 10) << 8) | @zext(before.unwrap_or(8'd0), 10))
+";
+
+    // Ensure zero chained-state warnings on read-before-mutate + remove_and_put.
+    let map = load_with_std(src);
+    let warnings = ddl::driver::check_with_warnings(&map, &EmitOptions::default())
+        .unwrap_or_else(|d| panic!("check failed:\n{}", map.render_all(&d)));
+    assert!(
+        warnings.is_empty(),
+        "expected 0 warnings for read-before-mutate remove_and_put, got:\n{}",
+        map.render_all(&warnings)
+    );
+
+    let pack = |do_rm: u8, rm_k: u8, do_put: u8, put_k: u8, put_v: u8, q_k: u8| -> u128 {
+        ((do_rm as u128) << 21)
+            | ((rm_k as u128) << 17)
+            | ((do_put as u128) << 16)
+            | ((put_k as u128) << 12)
+            | ((put_v as u128) << 4)
+            | (q_k as u128)
+    };
+
+    // Exercise all 11 cases on N=4:
+    let ops: Vec<(u8, u8, u8, u8, u8, u8)> = vec![
+        (0, 0, 0, 0, 0, 1),    // no-op on empty
+        (0, 0, 1, 1, 11, 1),   // put(1, 11), before=None
+        (0, 0, 1, 2, 22, 1),   // put(2, 22), before(1)=11
+        (0, 0, 1, 3, 33, 2),   // put(3, 33), before(2)=22
+        (0, 0, 1, 4, 44, 3),   // put(4, 44) -> FULL, before(3)=33
+        (0, 0, 1, 5, 55, 4),   // put(5, 55) on FULL -> overflow (ok=0), before(4)=44
+        (1, 9, 1, 5, 55, 5),   // rm miss + put miss on FULL -> overflow (ok=0), before(5)=None
+        (1, 2, 1, 5, 55, 2),   // rm hit(2) + put miss(5,55) on FULL -> reuses slot! ok=1, before(2)=22
+        (0, 0, 0, 0, 0, 2),    // verify 2 removed
+        (0, 0, 0, 0, 0, 5),    // verify 5 present (=55)
+        (1, 3, 1, 3, 99, 3),   // rm(3) + put(3, 99) SAME KEY -> new val wins! ok=1, before(3)=33
+        (1, 1, 1, 3, 77, 3),   // rm(1) + put existing(3, 77) -> ok=1, before(3)=99
+        (0, 0, 0, 0, 0, 1),    // verify 1 removed
+        (0, 0, 0, 0, 0, 3),    // verify 3 updated (=77)
+        (1, 4, 0, 0, 0, 4),    // rm-only hit(4), before(4)=44
+        (1, 4, 0, 0, 0, 4),    // rm-only miss(4), before(4)=None
+        (1, 5, 1, 6, 66, 5),   // rm(5) + put(6, 66) with free slots -> ok=1, before(5)=55
+        (0, 0, 0, 0, 0, 6),    // verify 6 present (=66)
+    ];
+
+    let mut model: std::collections::HashMap<u8, u8> = std::collections::HashMap::new();
+    let mut raw = Vec::new();
+    let mut exp = Vec::new();
+    for &(do_rm, rm_k, do_put, put_k, put_v, q_k) in &ops {
+        raw.push(pack(do_rm, rm_k, do_put, put_k, put_v, q_k));
+        let before = model.get(&q_k).copied();
+        if do_rm != 0 {
+            model.remove(&rm_k);
+        }
+        let ok = if do_put != 0 {
+            if model.contains_key(&put_k) || model.len() < 4 {
+                model.insert(put_k, put_v);
+                1u128
+            } else {
+                0u128
+            }
+        } else {
+            1u128
+        };
+        let (f, v) = match before {
+            Some(v) => (1u128, v as u128),
+            None => (0u128, 0u128),
+        };
+        exp.push((ok << 9) | (f << 8) | v);
+    }
+
+    let got = run_pipe_with_std(src, "CamRmPutTester", 22, 10, raw, exp.len(), 2000, 91);
+    assert_eq!(got, exp, "Cam<u4, u8, 4>::remove_and_put mismatch");
+
+    // Boundary check for N = 1 (single-slot CAM).
+    let n1_ops: Vec<(u8, u8, u8, u8, u8, u8)> = vec![
+        (0, 0, 1, 7, 10, 7), // insert 7->10 (ok=1, before=None)
+        (0, 0, 1, 8, 20, 7), // full overflow (ok=0, before=10)
+        (1, 7, 1, 8, 20, 7), // atomic swap 7->8 on full N=1 CAM (ok=1, before=10)
+        (1, 8, 1, 8, 30, 8), // same-key replace 8->30 (ok=1, before=20)
+        (1, 8, 0, 0, 0, 8),  // remove 8 (ok=1, before=30)
+        (0, 0, 0, 0, 0, 8),  // verify empty (ok=1, before=None)
+    ];
+    let mut m1: std::collections::HashMap<u8, u8> = std::collections::HashMap::new();
+    let mut raw1 = Vec::new();
+    let mut exp1 = Vec::new();
+    for &(do_rm, rm_k, do_put, put_k, put_v, q_k) in &n1_ops {
+        raw1.push(pack(do_rm, rm_k, do_put, put_k, put_v, q_k));
+        let before = m1.get(&q_k).copied();
+        if do_rm != 0 {
+            m1.remove(&rm_k);
+        }
+        let ok = if do_put != 0 {
+            if m1.contains_key(&put_k) || m1.is_empty() {
+                m1.insert(put_k, put_v);
+                1u128
+            } else {
+                0u128
+            }
+        } else {
+            1u128
+        };
+        let (f, v) = match before {
+            Some(v) => (1u128, v as u128),
+            None => (0u128, 0u128),
+        };
+        exp1.push((ok << 9) | (f << 8) | v);
+    }
+    let got1 = run_pipe_with_std(src, "CamN1Tester", 22, 10, raw1, exp1.len(), 2000, 92);
+    assert_eq!(got1, exp1, "Cam<u4, u8, 1>::remove_and_put mismatch");
+}
