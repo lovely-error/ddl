@@ -717,3 +717,230 @@ process FifoTop (req: buffer in u9, rsp: buffer out Option<u8>)
         other => panic!("expected Changed, got {:?}", other),
     }
 }
+
+#[test]
+fn chained_state_calls_emit_non_fatal_warnings_with_branch_and_cycle_precision() {
+    let base_state = "\
+state RegBox
+    val: u8 = 8'd0
+
+impl RegBox
+    fun read (self) -> u8
+        return self.val
+
+    fun bump (inout self, d: u8)
+        self.val = self.val + d
+
+    fun set (inout self, v: u8)
+        self.val = v
+
+state OuterBox
+    inner: RegBox
+
+impl OuterBox
+    fun reset_all (inout self)
+        self.inner.val = 8'd0
+";
+
+    // 1. Chained mutate->mutate and mutate->read in one cycle MUST warn (non-fatal).
+    let bad_src = format!(
+        "{}\n{}",
+        base_state,
+        concat!(
+            "process Chained (a: buffer in u8, b: buffer in u8, o: buffer out u8)\n",
+            "    var box: RegBox\n",
+            "    loop\n",
+            "        let (x, hx) = @try_rcv(a)\n",
+            "        if hx then\n",
+            "            box.bump(x)\n",
+            "        let (y, hy) = @try_rcv(b)\n",
+            "        if hy then\n",
+            "            box.set(y)\n",
+            "        let v = box.read()\n",
+            "        let _ = @try_send(o, v)\n",
+        )
+    );
+    let map = SourceMap::new("chained.ddl", &bad_src);
+    let warnings = ddl::driver::check_with_warnings(&map, &EmitOptions::default())
+        .unwrap_or_else(|d| panic!("chained warning must be non-fatal:\n{}", map.render_all(&d)));
+    assert_eq!(warnings.len(), 2, "expected 2 warnings:\n{}", map.render_all(&warnings));
+    assert!(warnings.iter().all(|w| w.severity == ddl::diag::Severity::Warning));
+    let rendered = map.render_all(&warnings);
+    assert!(
+        rendered.contains("chained mutating state call `box.set(...)` after `box.bump(...)`"),
+        "{}",
+        rendered
+    );
+    assert!(
+        rendered.contains("state read `box.read(...)` follows mutating call `box.set(...)`"),
+        "{}",
+        rendered
+    );
+
+    // 2. Read-before-mutate, mutually exclusive branches, distinct states,
+    //    blocking cycle boundaries, early returns, and clean single-stage
+    //    `sequence` read-before-mutate MUST NOT emit any warnings.
+    let clean_src = format!(
+        "{}\n{}",
+        base_state,
+        concat!(
+            "impl RegBox\n",
+            "    fun early_ret_mut (inout self, c: u1, x: u8)\n",
+            "        if c then\n",
+            "            self.bump(x)\n",
+            "            return\n",
+            "        self.set(x)\n",
+            "\n",
+            "process CleanProc (inp: buffer in u8, outp: buffer out u8)\n",
+            "    var a: RegBox\n",
+            "    var b: RegBox\n",
+            "    loop\n",
+            "        let x = @rcv(inp)\n",
+            "        let r = a.read()\n",
+            "        if x[0] then\n",
+            "            a.bump(x)\n",
+            "        else\n",
+            "            a.set(x)\n",
+            "        let rb = b.read()\n",
+            "        @send(outp, r + rb)\n",
+            "        let y = @rcv(inp)\n",
+            "        let after_cycle = a.read()\n",
+            "        b.early_ret_mut(y[0], y)\n",
+            "        @send(outp, after_cycle + y)\n",
+            "\n",
+            "sequence CleanSeq (inp: buffer in u8, outp: buffer out u8)\n",
+            "    var s: RegBox\n",
+            "    let x = @rcv(inp)\n",
+            "    let v = s.read()\n",
+            "    s.bump(x)\n",
+            "    |||\n",
+            "    @send(outp, v + x)\n",
+        )
+    );
+    let clean_map = SourceMap::new("clean.ddl", &clean_src);
+    let clean_warnings = ddl::driver::check_with_warnings(&clean_map, &EmitOptions::default())
+        .unwrap_or_else(|d| panic!("clean failed:\n{}", clean_map.render_all(&d)));
+    assert!(
+        clean_warnings.is_empty(),
+        "expected 0 warnings for clean patterns, got:\n{}",
+        clean_map.render_all(&clean_warnings)
+    );
+
+    // 3. Unrolled `for` loop mutating the same state >= 2 times and nested
+    //    sub-state overlap MUST warn.
+    let loop_and_nested_src = format!(
+        "{}\n{}",
+        base_state,
+        concat!(
+            "process LoopAndNested (inp: buffer in u8, outp: buffer out u8)\n",
+            "    var b: RegBox\n",
+            "    var o: OuterBox\n",
+            "    loop\n",
+            "        let x = @rcv(inp)\n",
+            "        for i in 0..3\n",
+            "            b.bump(x)\n",
+            "        o.inner.bump(x)\n",
+            "        o.reset_all()\n",
+            "        @send(outp, x)\n",
+        )
+    );
+    let ln_map = SourceMap::new("loop_nested.ddl", &loop_and_nested_src);
+    let ln_warnings = ddl::driver::check_with_warnings(&ln_map, &EmitOptions::default())
+        .unwrap_or_else(|d| panic!("loop_nested failed:\n{}", ln_map.render_all(&d)));
+    let ln_rendered = ln_map.render_all(&ln_warnings);
+    assert_eq!(ln_warnings.len(), 2, "expected 2 warnings:\n{}", ln_rendered);
+    assert!(ln_rendered.contains("`b.bump(...)` after `b.bump(...)`"), "{}", ln_rendered);
+    assert!(
+        ln_rendered.contains("`o.reset_all(...)` after `o.inner.bump(...)`"),
+        "{}",
+        ln_rendered
+    );
+    assert!(ln_rendered.contains("`o.inner.val`"), "{}", ln_rendered);
+
+    // 4. Disjoint leaf fields on the SAME `state` (and disjoint sibling
+    //    sub-states) MUST NOT warn, while reading/mutating a shared field
+    //    MUST warn and name the exact overlapping field(s).
+    let disjoint_src = format!(
+        "{}\n{}",
+        base_state,
+        concat!(
+            "state DualCounters\n",
+            "    rx: u8 = 8'd0\n",
+            "    tx: u8 = 8'd0\n",
+            "\n",
+            "impl DualCounters\n",
+            "    fun inc_rx (inout self, d: u8)\n",
+            "        self.rx = self.rx + d\n",
+            "    fun inc_tx (inout self, d: u8)\n",
+            "        self.tx = self.tx + d\n",
+            "    fun get_tx (self) -> u8\n",
+            "        return self.tx\n",
+            "    fun sum (self) -> u8\n",
+            "        return self.rx + self.tx\n",
+            "\n",
+            "state PairBox\n",
+            "    left: RegBox\n",
+            "    right: RegBox\n",
+            "\n",
+            "process DisjointOk (inp: buffer in u8, outp: buffer out u8)\n",
+            "    var dc: DualCounters\n",
+            "    var pb: PairBox\n",
+            "    loop\n",
+            "        let x = @rcv(inp)\n",
+            "        dc.inc_rx(x)\n",
+            "        let tx_before = dc.get_tx()\n",
+            "        dc.inc_tx(x)\n",
+            "        pb.left.bump(x)\n",
+            "        pb.right.bump(x)\n",
+            "        @send(outp, tx_before)\n",
+        )
+    );
+    let disj_map = SourceMap::new("disjoint.ddl", &disjoint_src);
+    let disj_warnings = ddl::driver::check_with_warnings(&disj_map, &EmitOptions::default())
+        .unwrap_or_else(|d| panic!("disjoint failed:\n{}", disj_map.render_all(&d)));
+    assert!(
+        disj_warnings.is_empty(),
+        "expected 0 warnings for disjoint fields/sub-states, got:\n{}",
+        disj_map.render_all(&disj_warnings)
+    );
+
+    let shared_src = format!(
+        "{}\n{}",
+        disjoint_src,
+        concat!(
+            "process SharedOverlap (inp: buffer in u8, outp: buffer out u8)\n",
+            "    var dc: DualCounters\n",
+            "    loop\n",
+            "        let x = @rcv(inp)\n",
+            "        dc.inc_rx(x)\n",
+            "        dc.inc_tx(x)\n",
+            "        let s = dc.sum()\n",
+            "        @send(outp, s)\n",
+        )
+    );
+    let shared_map = SourceMap::new("shared.ddl", &shared_src);
+    let shared_warnings = ddl::driver::check_with_warnings(&shared_map, &EmitOptions::default())
+        .unwrap_or_else(|d| panic!("shared failed:\n{}", shared_map.render_all(&d)));
+    let shared_rendered = shared_map.render_all(&shared_warnings);
+    assert_eq!(
+        shared_warnings.len(),
+        1,
+        "expected exactly 1 warning (on dc.sum reading both mutated fields):\n{}",
+        shared_rendered
+    );
+    assert!(shared_rendered.contains("`dc.sum(...)`"), "{}", shared_rendered);
+    assert!(shared_rendered.contains("`dc.rx`, `dc.tx`"), "{}", shared_rendered);
+
+    // 5. CLI `ddl check` surfaces warnings on stderr and exits 0.
+    let tmp = std::env::temp_dir().join("ddl_state_chain_warn_cli.ddl");
+    std::fs::write(&tmp, &bad_src).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ddl"))
+        .arg("check")
+        .arg(&tmp)
+        .output()
+        .expect("invoke ddl check");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(out.status.success(), "ddl check must succeed on warnings");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("warning:"), "expected warning on stderr, got:\n{}", stderr);
+}

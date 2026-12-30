@@ -172,6 +172,13 @@ pub enum Emit {
     Check,
 }
 
+/// Result of a successful compilation, carrying any non-fatal warnings.
+#[derive(Debug, Clone)]
+pub struct CompileOutput {
+    pub output: String,
+    pub warnings: Vec<Diag>,
+}
+
 pub fn compile_to_verilog(map: &SourceMap, opts: &EmitOptions) -> Result<String, Vec<Diag>> {
     compile(map, opts, Emit::Verilog)
 }
@@ -183,7 +190,12 @@ pub fn compile_to_verilog(map: &SourceMap, opts: &EmitOptions) -> Result<String,
 /// several roots the output should present, which is a question only a build
 /// has to answer.
 pub fn check(map: &SourceMap, opts: &EmitOptions) -> Result<(), Vec<Diag>> {
-    compile(map, opts, Emit::Check).map(|_| ())
+    check_with_warnings(map, opts).map(|_| ())
+}
+
+/// Like [`check`], returning any non-fatal warnings emitted during checking.
+pub fn check_with_warnings(map: &SourceMap, opts: &EmitOptions) -> Result<Vec<Diag>, Vec<Diag>> {
+    compile_with_warnings(map, opts, Emit::Check).map(|out| out.warnings)
 }
 
 /// The stack the compiler runs on.
@@ -234,6 +246,15 @@ fn lowered<T>(
 }
 
 pub fn compile(map: &SourceMap, opts: &EmitOptions, emit: Emit) -> Result<String, Vec<Diag>> {
+    compile_with_warnings(map, opts, emit).map(|out| out.output)
+}
+
+/// Like [`compile`], also returning any non-fatal warnings emitted on success.
+pub fn compile_with_warnings(
+    map: &SourceMap,
+    opts: &EmitOptions,
+    emit: Emit,
+) -> Result<CompileOutput, Vec<Diag>> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(COMPILER_STACK)
@@ -600,7 +621,7 @@ fn compile_on_this_stack(
     map: &SourceMap,
     opts: &EmitOptions,
     emit: Emit,
-) -> Result<String, Vec<Diag>> {
+) -> Result<CompileOutput, Vec<Diag>> {
     let parsed = parse_source(map)?;
     let mut sink = DiagSink::new(map);
     let raw = RawProgram::from_decls(map, &parsed.decls, &mut sink);
@@ -643,7 +664,7 @@ fn compile_on_this_stack(
         for im in &raw.impls {
             out.push_str(&format!("{:#?}\n", im));
         }
-        return Ok(out);
+        return Ok(CompileOutput { output: out, warnings: sink.into_diags() });
     }
 
     // Pass 2: demand-driven monomorphization, typechecking, and CTFE.
@@ -789,10 +810,14 @@ fn compile_on_this_stack(
         return Err(sink.into_diags());
     }
     if drawing {
-        return Ok(crate::dot::render(&drawn));
+        return Ok(CompileOutput { output: crate::dot::render(&drawn), warnings: sink.into_diags() });
     }
     if emit == Emit::Check {
-        return if sink.has_errors() { Err(sink.into_diags()) } else { Ok(String::new()) };
+        return if sink.has_errors() {
+            Err(sink.into_diags())
+        } else {
+            Ok(CompileOutput { output: String::new(), warnings: sink.into_diags() })
+        };
     }
     if emitted == 0 {
         return Err(vec![Diag::error_no_span(
@@ -884,7 +909,7 @@ fn compile_on_this_stack(
             }
         }
     }
-    Ok(out)
+    Ok(CompileOutput { output: out, warnings: sink.into_diags() })
 }
 
 /// Renders diagnostics and reports whether any of them were fatal.
